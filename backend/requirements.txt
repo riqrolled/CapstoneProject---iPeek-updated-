@@ -96,9 +96,9 @@ protobuf==7.35.1
 py_rust_stemmers==0.1.8
 pyasn1==0.6.4
 pycparser==3.0
-pydantic==2.14.0
+pydantic==2.14.3
 pydantic-settings==2.15.0
-pydantic_core==2.50.0
+pydantic_core==2.50.4
 Pygments==2.20.0
 PyMuPDF==1.24.13
 PyPika==0.51.1

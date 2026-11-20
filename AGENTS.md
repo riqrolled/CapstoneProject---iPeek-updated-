@@ -21,7 +21,8 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   `department` is a 400, and only the canonical college name is stored.
   Librarians are exempt (they are not tied to a college).
 - Password recovery is self-service by email OTP only, which emails a newly generated
-  password. There is no admin password reset and no refresh token; JWT lifetime comes
+  password. There is no admin password reset and no refresh token: POST /auth/refresh
+  only slides a still-valid token for an active user (rate-limited); JWT lifetime comes
   from ACCESS_TOKEN_EXPIRE_MINUTES in config.py.
 - Users are soft-deleted only (is_active). Never hard-delete users or cascade-delete
   their research.
@@ -64,6 +65,26 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   floating overlays, navy/yellow/orange palette. Do not reinterpret it per page.
 
 ### Ask maintenance and verification
+- Ask resolves context only when the request carries it: a first-turn question
+  uses the query verbatim (one Groq answer call), so resolver and rewrite calls
+  are skipped. ASK_QUERY_REWRITE (default off) adds an optional rewrite call;
+  ASK_MIN_PAPER_SCORE (top-3 chunk cosine mean) and ASK_MAX_PAPERS still gate
+  retrieval. No relevant paper returns status `no_relevant_research` without an
+  LLM call. Only fully answered results are cached. Reasoning
+  (ASK_REASONING_EFFORT) is never returned, stored or logged. Ask uses query
+  rewriting and reasoning only as server-side pipeline steps and remains
+  single-turn on the server: the bounded request context is its only memory,
+  and no conversation history is persisted.
+- The same answer call emits strict JSON SUMMARY/GAP/RECOMMENDATION rows for
+  every paper that passed the relevance gate. The server validates ids and
+  cells, fills skipped papers with "Not stated in the retrieved excerpts.",
+  caps cells at 60 words, sorts rows by score and never HTML-processes text.
+  One malformed JSON retry is allowed; then the answer still returns with
+  `table: null` and a `table_notice`. Successful answers carry a `disclaimer`.
+  Ask outcomes are honest and specific: `status` distinguishes an empty
+  repository from insufficient evidence and from a partial answer, and failures
+  use the typed `reason`/`retryable`/`retry_after_seconds` contract rather than
+  a generic error.
 - Completed work: Ask, the watermarked reader, the student/librarian role model,
   and removal of active kiosk functionality follow the scope and auth rules above.
 - Historical verification counts (not permanent expected values): reindex completed
@@ -77,8 +98,19 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   numbers against retrieved sources. Use actual source/page metadata and discard
   generated line references. Never return `found:true` with zero citations or cache
   invalid answers; evict legacy cached answers with that invalid shape.
-- Distinguish generation failures (including missing valid citations; HTTP 502)
-  from genuine retrieval no-results responses (`found:false`).
+- Every 200 Ask response carries `status` (`answered`, `no_relevant_research`,
+  `insufficient_evidence`, `partial`), human `message` and `answer` (string or null).
+  `insufficient_evidence` still returns the table and any citations; `partial` means
+  the answer stands but the table is null. Only `answered` results are cached.
+- Every non-2xx Ask response uses one shape:
+  `{"detail", "reason", "retryable", "retry_after_seconds"}`. Handle Groq exceptions
+  by type (rate limit, daily limit, timeout, connection, bad request) and map
+  retrieval failures to `search_unavailable`. Never expose provider text, keys or
+  stack traces. Distinguish generation failures (including missing valid citations;
+  HTTP 502) from genuine retrieval no-results responses (`found:false`).
+- The answer prompt states that only approved repository research is visible and
+  forbids inventing sources; the answer model must emit `INSUFFICIENT_EVIDENCE` when
+  the excerpts cannot answer, and the server turns that into the stable message.
 - Unresolved finding: the earlier empty-index claim is not established; the
   pre-reindex backup contained 75 sources and 16,031 chunks.
 - Pending verification: confirm the citation fix through the live Ask endpoint with
@@ -126,7 +158,13 @@ recreate them (storage keys come from safe_object_key() only).
   placeholder is “Ask a follow-up about this topic…”. Landing chips (“smart irrigation
   system”, “e-waste awareness in communities”, “AI in education”) fill/focus without
   submitting and hide after first submission.
-- Ask exchanges append in page memory only. Requests send the current `query`,
+- Ask memory is client-side `sessionStorage` only (`ipeek_ask_state`, versioned):
+  draft, college/year filters, the last 10 exchanges (request snapshot plus
+  answer/found/citations/topic_changed/resolved_query) and the scroll position,
+  capped at about 200 KB. Returning to Ask (reload, Browse, My Submissions, paper
+  overlay) restores that view without a new `/search/ask` request. It is never
+  written to localStorage or sent anywhere; New conversation, logout, a 401 and
+  the browser-closed marker clear it. Requests send the current `query`,
   `college_id`, `year` and bounded recent context. Keep the context helper text,
   500-character validation, one active request, per-answer loading/errors and manual
   retries using the original filters, query and context snapshot.
@@ -134,6 +172,10 @@ recreate them (storage keys come from safe_object_key() only).
   mobile sources expand beneath their corresponding answer. Scope citation numbers
   and source links to each answer, use returned metadata, and preserve the existing
   research detail/watermarked-reader flow. Render server text safely.
+- Render the comparison table as its own field directly under the answer prose
+  (paper heading with citation link then SUMMARY/GAP/RECOMMENDATION cells), with
+  the disclaimer below it; a null table shows only `table_notice`. Clear the
+  composer once a valid question is accepted, while retries keep their snapshot.
 - New conversation clears displayed exchanges and all context, and invalidates late responses. Preserve
   keyboard/IME handling, visible focus, restrained reduced-motion-aware transitions,
   responsive composer visibility and readers' position when viewing older messages.
@@ -174,8 +216,12 @@ recreate them (storage keys come from safe_object_key() only).
   visible keyboard focus, accessible labels, and hover/focus tooltips. Mobile Sign
   out stays in the header with a 44px touch target for every role, including locked
   library terminals; preserve existing confirmations and session-clearing behavior.
-- Context-aware Ask follow-ups are allowed; do not persist conversation
-  history. Do not hardcode secrets,
+- A visible tab with recent activity slides the session with POST /auth/refresh about
+  every 30 minutes; an idle tab is not renewed. CORS exposes Retry-After so the client
+  can honour 429 backoff. Clearing the session still removes every sessionStorage key
+  (including Ask memory) and the browser-session cookie.
+- Context-aware Ask follow-ups are allowed; never persist conversation history
+  on the server and never add a history field to the API. Do not hardcode secrets,
   URLs, or test data in application code.
 
 Stop the backend before running bulk_ingest.py or reindex_chroma.py, and start it again afterward (local Chroma is not safe for two processes).

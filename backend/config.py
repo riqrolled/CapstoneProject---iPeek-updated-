@@ -52,6 +52,9 @@ DISCREPANCY_THRESHOLD    = 0.85
 PREVIEW_MAX_AGE_SECONDS  = 3600
 
 LOGIN_RATE_LIMIT = "10/minute"
+# Sliding-session renewal (POST /auth/refresh). Generous: a tab refreshes
+# about every 30 minutes, so the limit only stops abuse, not normal use.
+REFRESH_RATE_LIMIT = os.environ.get("REFRESH_RATE_LIMIT", "30/minute")
 
 # ─────────────────────────────────────────────────────────────────────────
 # Single-turn cited repository Q&A (POST /search/ask).
@@ -65,6 +68,24 @@ SEARCH_RERANK_TOP_N = int(os.environ.get("SEARCH_RERANK_TOP_N", "6"))
 SEARCH_CACHE_TTL_SECONDS = int(os.environ.get("SEARCH_CACHE_TTL_SECONDS", "600"))
 SEARCH_RATE_LIMIT_PER_MINUTE = int(os.environ.get("SEARCH_RATE_LIMIT_PER_MINUTE", "10"))
 SEARCH_RATE_LIMIT_PER_DAY = int(os.environ.get("SEARCH_RATE_LIMIT_PER_DAY", "60"))
+
+# Query understanding, paper-level relevance and reasoning for /search/ask.
+# ASK_MIN_PAPER_SCORE is provisional: a paper's score is the mean of its top
+# three chunk cosine scores, and only papers at or above this floor are used.
+# Phase 3: off by default so a first-turn question costs ONE Groq answer call.
+# Enable it to trade an extra rewrite call for 1-3 expanded retrieval queries.
+ASK_QUERY_REWRITE = (
+    os.environ.get("ASK_QUERY_REWRITE", "false").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+ASK_MIN_PAPER_SCORE = float(os.environ.get("ASK_MIN_PAPER_SCORE", "0.55"))
+ASK_MAX_PAPERS = int(os.environ.get("ASK_MAX_PAPERS", "5"))
+# "low" is the cost-conscious default requested for gpt-oss-120b; override
+# with ASK_REASONING_EFFORT when deeper reasoning is worth the tokens.
+ASK_REASONING_EFFORT = os.environ.get("ASK_REASONING_EFFORT", "low")
+# Reasoning tokens and the table rows count toward this cap; the single answer
+# call now returns the prose answer plus up to ASK_MAX_PAPERS table rows.
+ASK_MAX_COMPLETION_TOKENS = int(os.environ.get("ASK_MAX_COMPLETION_TOKENS", "3072"))
 
 # ─────────────────────────────────────────────────────────────────────────
 # View-only PDF reader (server-rendered, watermarked page images).
@@ -80,8 +101,10 @@ ENFORCE_PDF_CONSENT = (
 )
 
 # ─────────────────────────────────────────────────────────────────────────
-# Access-token lifetime (minutes). No refresh tokens: when a token expires
-# the client must log in again (401 "Session expired. Please log in again.").
+# Access-token lifetime (minutes). A token is still valid until it expires;
+# POST /auth/refresh slides the window by issuing a new one for an active
+# user. Without a refresh the client must log in again (401 "Session expired.
+# Please log in again.").
 # ─────────────────────────────────────────────────────────────────────────
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "120"))
 

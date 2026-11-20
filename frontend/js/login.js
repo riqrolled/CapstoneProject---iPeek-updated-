@@ -64,13 +64,9 @@ async function login() {
   btn.textContent = "Signing in...";
 
   try {
-    const result = await apiLogin(uid, pwd);
+    await apiLogin(uid, pwd);
 
-    // Display-only — carries no authority. Every protected backend
-    // route checks the real JWT via require_role(), not this value.
-    sessionStorage.setItem("role", result.role);
-    sessionStorage.setItem("uid",  result.full_name || uid);
-
+    // apiMe() caches the user for instant paint on the landing page.
     const me = await apiMe();
     window.location.href = landingPage(me);
 
@@ -231,7 +227,7 @@ async function initializeHome() {
   if (_getToken()) {
     try { window.location.replace(landingPage(await apiMe())); return; }
     catch (error) {
-      if (error.status === 403) sessionStorage.clear();
+      if (error.status === 401 || error.status === 403) clearClientState();
       showErr("loginErr", error.message);
     }
   }

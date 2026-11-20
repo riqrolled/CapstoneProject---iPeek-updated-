@@ -327,10 +327,41 @@ class AskCitationOut(BaseModel):
     score: float
 
 
+class AskTableRowOut(BaseModel):
+    research_id: int
+    title: str
+    authors: str
+    year: Optional[int] = None
+    college: str
+    # Excerpt number in the answer, kept stable when rows are sorted by score.
+    citation_n: int
+    score: float
+    summary: str
+    gap: str
+    recommendation: str
+
+
+class AskTableOut(BaseModel):
+    columns: list[str] = Field(default_factory=lambda: ["summary", "gap", "recommendation"])
+    rows: list[AskTableRowOut] = Field(default_factory=list)
+
+
 class AskOut(BaseModel):
-    answer: str
+    answer: Optional[str] = None
+    # Stable outcome code: "answered", "no_relevant_research",
+    # "insufficient_evidence" or "partial".
+    status: str = "answered"
+    # Human wording for the outcome (safe to show verbatim).
+    message: str = ""
     found: bool
     citations: list[AskCitationOut]
     resolved_query: str = ""
     clarification_needed: bool = False
     topic_changed: bool = False
+    # Queries actually used for retrieval (original first, then rewrites).
+    search_queries: list[str] = Field(default_factory=list)
+    # Per-paper SUMMARY / GAP / RECOMMENDATION comparison, sorted by score.
+    # null when the strict JSON could not be built after one retry.
+    table: Optional[AskTableOut] = None
+    table_notice: Optional[str] = None
+    disclaimer: str = ""

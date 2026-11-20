@@ -10,7 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import create_access_token, generate_password, hash_password, verify_password
-from config import LOGIN_RATE_LIMIT
+from config import LOGIN_RATE_LIMIT, REFRESH_RATE_LIMIT
 from database import get_db
 from dependencies import get_current_user
 from models import College, RoleEnum, User
@@ -208,6 +208,30 @@ async def login(
         data={"sub": str(user.id), "role": user.role.value, "sid": uuid4().hex}
     )
     return Token(access_token=access_token, role=user.role, fullname=user.fullname)
+
+
+@router.post("/refresh", response_model=Token)
+@limiter.limit(REFRESH_RATE_LIMIT)
+async def refresh(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+):
+    """Optional sliding session: accepts a STILL-VALID token from an active
+    user and returns a new token with a fresh expiry inside the same window.
+
+    There is no refresh token and no server-side session store: this is not
+    a new credential, it only re-issues the same claims for a caller whose
+    current token has not expired. get_current_user rejects a missing,
+    invalid or expired token (401), a deactivated account (401) and a
+    legacy faculty account (403), so none of them can slide a session."""
+    access_token = create_access_token(
+        data={"sub": str(current_user.id), "role": current_user.role.value, "sid": uuid4().hex}
+    )
+    return Token(
+        access_token=access_token,
+        role=current_user.role,
+        fullname=current_user.fullname,
+    )
 
 
 def _with_college(user: User) -> UserOut:

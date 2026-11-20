@@ -1,8 +1,11 @@
 import sys
 import os
+import re
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from fastapi.responses import JSONResponse
+from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
@@ -15,9 +18,34 @@ from routers import (
 
 limiter = Limiter(key_func=get_remote_address)
 
+
+def _retry_after_seconds(detail: str) -> int:
+    """Turn a slowapi limit detail ("3 per 1 minute") into seconds for the
+    Retry-After header so the client can back off for the real window."""
+    for unit, seconds in (("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400)):
+        if unit in detail:
+            match = re.search(r"(\d+)\s*" + unit, detail)
+            return max(1, (int(match.group(1)) if match else 1) * seconds)
+    return 60
+
+
+def _rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    """Same body as slowapi's default handler, plus Retry-After (which the
+    browser can read because CORSMiddleware exposes it)."""
+    response = JSONResponse(
+        {"error": f"Rate limit exceeded: {exc.detail}"}, status_code=429
+    )
+    response.headers["Retry-After"] = str(_retry_after_seconds(str(exc.detail)))
+    return response
+
+
 app = FastAPI(title="iPeek: Centralized Digital Repository API")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# Ask keeps the shared error shape for invalid bodies; other routes unchanged.
+app.add_exception_handler(
+    RequestValidationError, search_routes.ask_validation_error_handler,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,6 +56,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Without this the browser cannot read Retry-After on a 429, so the
+    # frontend could not back off for the server-provided time.
+    expose_headers=["Retry-After"],
 )
 
 @app.on_event("startup")

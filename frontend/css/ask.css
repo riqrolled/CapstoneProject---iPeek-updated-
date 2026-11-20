@@ -56,6 +56,20 @@
 .ask-prose > * + * { margin-top: 12px; }
 .ask-prose :is(ul, ol) { padding-left: 24px; }
 .ask-citation { color: var(--primary); font-weight: 700; text-decoration: underline; padding: 3px; }
+.ask-table-host { margin-top: 20px; }
+.ask-table-host:empty { display: none; }
+.ask-table-title { font: 700 1.05rem var(--font-serif); color: var(--primary); margin-bottom: 10px; }
+.ask-table-scroll { overflow-x: auto; border: 1px solid #e6dfd2; border-radius: 14px; background: #fffdf8; scrollbar-gutter: stable; }
+.ask-table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: .8rem; line-height: 1.7; }
+.ask-table th, .ask-table td { padding: 11px 13px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.ask-table thead th { background: #f5f1e8; color: var(--primary); font-size: .7rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; border-bottom: 1px solid #e6dfd2; }
+.ask-table tbody + tbody th { border-top: 1px solid #e6dfd2; }
+.ask-table .ask-table-paper-cell { background: #fff9e6; color: var(--primary); font-weight: 600; }
+.ask-table-paper-cell a { color: var(--primary); text-decoration: underline; }
+.ask-table-meta { display: block; margin-top: 3px; color: var(--muted); font-size: .72rem; font-weight: 400; }
+.ask-table td { border-top: 1px solid #f0ebe1; }
+.ask-table-disclaimer { margin-top: 9px; color: var(--muted); font-size: .72rem; line-height: 1.6; }
+.ask-table-notice { margin-top: 14px; }
 .ask-loading { color: var(--muted); }
 .ask-loading::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 10px; background: var(--accent); }
 .ask-error { color: #982f2f; }
