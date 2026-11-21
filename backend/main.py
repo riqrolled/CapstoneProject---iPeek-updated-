@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import logging
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,12 +11,13 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 from database import init_db
-from config import CORS_ORIGINS
+from config import ASK_MAX_PAPERS, ASK_MIN_RERANK_SCORE, CORS_ORIGINS
 from routers import (
     admin_routes, ai_routes, auth_routes, notification_routes,
     research_routes, search_routes,
 )
 
+logger = logging.getLogger(__name__)
 limiter = Limiter(key_func=get_remote_address)
 
 
@@ -63,6 +65,10 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def on_startup():
+    logger.info(
+        "Ask relevance gate active: ASK_MIN_RERANK_SCORE=%.4f ASK_MAX_PAPERS=%d",
+        ASK_MIN_RERANK_SCORE, ASK_MAX_PAPERS,
+    )
     await init_db()
 
 

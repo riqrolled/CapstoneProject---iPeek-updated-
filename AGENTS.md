@@ -66,19 +66,32 @@ the only LLM. SMTP is used for OTP and generated-password emails.
 
 ### Ask maintenance and verification
 - Ask resolves context only when the request carries it: a first-turn question
-  uses the query verbatim (one Groq answer call), so resolver and rewrite calls
-  are skipped. ASK_QUERY_REWRITE (default off) adds an optional rewrite call;
-  ASK_MIN_PAPER_SCORE (top-3 chunk cosine mean) and ASK_MAX_PAPERS still gate
-  retrieval. No relevant paper returns status `no_relevant_research` without an
-  LLM call. Only fully answered results are cached. Reasoning
-  (ASK_REASONING_EFFORT) is never returned, stored or logged. Ask uses query
-  rewriting and reasoning only as server-side pipeline steps and remains
-  single-turn on the server: the bounded request context is its only memory,
-  and no conversation history is persisted.
+  uses the user's question for the answer and skips the resolver. With context,
+  the resolver may return `clarify` only for a genuine follow-up (pronouns,
+  `again`, `that one`, `compare them`, `the second paper`) or a question with no
+  topic; a self-contained question with two or more content words and no
+  follow-up marker is forced to `new_topic` by a server-side guard and searched.
+  ASK_QUERY_REWRITE is on by default: the rewrite call returns a short topic
+  phrase followed by up to two expansions, retrieval uses those, each chunk is
+  reranked against every rewrite query and keeps its best logit, and a rewrite
+  failure falls back silently to the original question. Paper relevance is the
+  maximum reranker logit over its chunks, gated by ASK_MIN_RERANK_SCORE and
+  capped by ASK_MAX_PAPERS; cosine is only the SEARCH_MIN_SCORE retrieval floor
+  and a tie-breaker. ASK_MIN_RERANK_SCORE is read from the environment at
+  import and startup logs its active numeric value. No paper passing the gate
+  returns `no_relevant_research` without an answer call. Displayed scores are a
+  sigmoid relevance estimate, not a probability of correctness. Only fully
+  answered results are cached.
+  Reasoning (ASK_REASONING_EFFORT) is never returned, stored or logged. Ask
+  uses query rewriting and reasoning only as server-side pipeline steps and
+  remains single-turn on the server: the bounded request context is its only
+  memory, and no conversation history is persisted.
 - The same answer call emits strict JSON SUMMARY/GAP/RECOMMENDATION rows for
   every paper that passed the relevance gate. The server validates ids and
   cells, fills skipped papers with "Not stated in the retrieved excerpts.",
-  caps cells at 60 words, sorts rows by score and never HTML-processes text.
+  drops rows whose three cells are all that placeholder unless the answer cites
+  the paper, caps cells at 60 words, sorts rows by relevance and never
+  HTML-processes text. If no rows remain the result is `no_relevant_research`.
   One malformed JSON retry is allowed; then the answer still returns with
   `table: null` and a `table_notice`. Successful answers carry a `disclaimer`.
   Ask outcomes are honest and specific: `status` distinguishes an empty
@@ -100,8 +113,14 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   invalid answers; evict legacy cached answers with that invalid shape.
 - Every 200 Ask response carries `status` (`answered`, `no_relevant_research`,
   `insufficient_evidence`, `partial`), human `message` and `answer` (string or null).
-  `insufficient_evidence` still returns the table and any citations; `partial` means
-  the answer stands but the table is null. Only `answered` results are cached.
+  For every status, `citations` is the union of every remaining table row and every
+  paper cited in the answer prose. Numbering is assigned last: after the gate, row
+  drops and citation validation, remaining rows are renumbered `1..k` in table order,
+  answer `[n]` markers are remapped, and markers for dropped papers are removed.
+  `citations[].n == table.rows[].citation_n`; `research_id` is the stable key.
+  All-`"Not stated"` rows are dropped unless cited; if none remain, the result is
+  `no_relevant_research` with no table and no citations. `partial` has a null table
+  and keeps the renumbered answer citations. Only `answered` results are cached.
 - Every non-2xx Ask response uses one shape:
   `{"detail", "reason", "retryable", "retry_after_seconds"}`. Handle Groq exceptions
   by type (rate limit, daily limit, timeout, connection, bad request) and map
@@ -116,6 +135,14 @@ the only LLM. SMTP is used for OTP and generated-password emails.
 - Pending verification: confirm the citation fix through the live Ask endpoint with
   the original query; isolated tests do not establish end-to-end behavior. Reconcile
   the earlier empty-index claim with the populated pre-reindex backup.
+- Librarian-only Ask evaluation is opt-in: an answered/partial response may carry a
+  short-lived in-memory eval_token (15 minutes, max 200 entries). Students never get
+  eval fields. Evaluated text lives only in memory; the `ask_evaluations` table stores
+  scores only (no question, answer, excerpts or reasons) and has RLS enabled.
+- DeepEval is imported lazily inside the evaluate path; telemetry/dotenv are disabled
+  before import and CONFIDENT_API_KEY is never set. Judge reasons, answers, excerpts
+  and prompts are never logged, returned or stored. Local `.deepeval` artifacts are
+  gitignored. Only Ask answer-evaluation needs deepeval.
 
 ## Reference files
 backend/bulk_ingest.py loads archive PDFs, with the folder name deciding the college.

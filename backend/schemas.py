@@ -365,3 +365,39 @@ class AskOut(BaseModel):
     table: Optional[AskTableOut] = None
     table_notice: Optional[str] = None
     disclaimer: str = ""
+
+
+class AskLibrarianOut(AskOut):
+    """Librarian responses add the opt-in evaluation handle; students never
+    receive these fields."""
+    eval_token: Optional[str] = None
+    eval_available: bool = False
+
+
+class AskEvaluateIn(BaseModel):
+    eval_token: str = Field(min_length=1, max_length=200)
+
+
+class AskEvaluationOut(BaseModel):
+    status: str
+    faithfulness: Optional[float] = None
+    answer_relevancy: Optional[float] = None
+    judge: str = "AI-judged"
+    model: str
+    evaluated_at: str
+
+
+class AskEvaluationSummaryMetric(BaseModel):
+    mean: Optional[float] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+
+
+class AskEvaluationSummaryOut(BaseModel):
+    count: int = 0
+    faithfulness: AskEvaluationSummaryMetric = Field(
+        default_factory=AskEvaluationSummaryMetric
+    )
+    answer_relevancy: AskEvaluationSummaryMetric = Field(
+        default_factory=AskEvaluationSummaryMetric
+    )

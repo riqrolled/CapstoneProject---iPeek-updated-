@@ -58,9 +58,9 @@ REFRESH_RATE_LIMIT = os.environ.get("REFRESH_RATE_LIMIT", "30/minute")
 
 # ─────────────────────────────────────────────────────────────────────────
 # Single-turn cited repository Q&A (POST /search/ask).
-# SEARCH_MIN_SCORE is provisional: the relevance floor applied to Cosine
-# similarity before re-ranking. SEARCH_TOP_K chunks are retrieved, the best
-# SEARCH_RERANK_TOP_N are re-ranked, then grouped into per-paper citations.
+# SEARCH_MIN_SCORE is the cosine retrieval floor (provisional). SEARCH_TOP_K
+# chunks per query are retrieved; those chunks are then reranked and gated by
+# the reranker, not by their cosine score.
 # ─────────────────────────────────────────────────────────────────────────
 SEARCH_MIN_SCORE = float(os.environ.get("SEARCH_MIN_SCORE", "0.35"))
 SEARCH_TOP_K = int(os.environ.get("SEARCH_TOP_K", "12"))
@@ -70,15 +70,19 @@ SEARCH_RATE_LIMIT_PER_MINUTE = int(os.environ.get("SEARCH_RATE_LIMIT_PER_MINUTE"
 SEARCH_RATE_LIMIT_PER_DAY = int(os.environ.get("SEARCH_RATE_LIMIT_PER_DAY", "60"))
 
 # Query understanding, paper-level relevance and reasoning for /search/ask.
-# ASK_MIN_PAPER_SCORE is provisional: a paper's score is the mean of its top
-# three chunk cosine scores, and only papers at or above this floor are used.
-# Phase 3: off by default so a first-turn question costs ONE Groq answer call.
-# Enable it to trade an extra rewrite call for 1-3 expanded retrieval queries.
+# Paper relevance is the maximum raw reranker logit over its chunks; only
+# papers at or above ASK_MIN_RERANK_SCORE are used. ASK_MIN_RERANK_SCORE is
+# provisional. Cosine is only the retrieval floor and a tie-breaker.
+# Rewriting is on by default: the rewrite call returns a short topic phrase
+# (search_queries[0]) plus up to two expansions; failure falls back silently
+# to the original question.
 ASK_QUERY_REWRITE = (
-    os.environ.get("ASK_QUERY_REWRITE", "false").strip().lower()
+    os.environ.get("ASK_QUERY_REWRITE", "true").strip().lower()
     not in {"0", "false", "no", "off"}
 )
-ASK_MIN_PAPER_SCORE = float(os.environ.get("ASK_MIN_PAPER_SCORE", "0.55"))
+ASK_MIN_RERANK_SCORE = float(
+    os.environ.get("ASK_MIN_RERANK_SCORE", "-1.0")
+)
 ASK_MAX_PAPERS = int(os.environ.get("ASK_MAX_PAPERS", "5"))
 # "low" is the cost-conscious default requested for gpt-oss-120b; override
 # with ASK_REASONING_EFFORT when deeper reasoning is worth the tokens.
@@ -86,6 +90,27 @@ ASK_REASONING_EFFORT = os.environ.get("ASK_REASONING_EFFORT", "low")
 # Reasoning tokens and the table rows count toward this cap; the single answer
 # call now returns the prose answer plus up to ASK_MAX_PAPERS table rows.
 ASK_MAX_COMPLETION_TOKENS = int(os.environ.get("ASK_MAX_COMPLETION_TOKENS", "3072"))
+
+# Librarian-only AI evaluation of Ask answers (DeepEval + Groq judge).
+# Evaluation is opt-in per response via a short-lived in-memory eval_token.
+ASK_EVAL_ENABLED = (
+    os.environ.get("ASK_EVAL_ENABLED", "true").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+# Shared in-process sliding 60-second token budget (Groq is about 8K TPM).
+ASK_EVAL_TPM_BUDGET = int(os.environ.get("ASK_EVAL_TPM_BUDGET", "6500"))
+ASK_EVAL_TTL_SECONDS = int(os.environ.get("ASK_EVAL_TTL_SECONDS", "900"))
+ASK_EVAL_MAX_ENTRIES = int(os.environ.get("ASK_EVAL_MAX_ENTRIES", "200"))
+ASK_EVAL_TIMEOUT_SECONDS = int(os.environ.get("ASK_EVAL_TIMEOUT_SECONDS", "180"))
+# Double-click guard only; there is deliberately no daily evaluation cap.
+ASK_EVAL_RATE_LIMIT_SECONDS = int(os.environ.get("ASK_EVAL_RATE_LIMIT_SECONDS", "3"))
+ASK_EVAL_DEBUG_REASONS = (
+    os.environ.get("ASK_EVAL_DEBUG_REASONS", "false").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+# Judge reasons are written ONLY here (when debug is on); never logged,
+# returned or stored in the database.
+ASK_EVAL_DEBUG_REASONS_FILE = os.environ.get("ASK_EVAL_DEBUG_REASONS_FILE")
 
 # ─────────────────────────────────────────────────────────────────────────
 # View-only PDF reader (server-rendered, watermarked page images).
