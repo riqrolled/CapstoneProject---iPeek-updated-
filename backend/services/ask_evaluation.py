@@ -20,7 +20,7 @@ import re
 import secrets
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 # Must be set BEFORE deepeval is imported. They are set repeatedly here (and
@@ -37,9 +37,9 @@ from config import (  # noqa: E402
     ASK_EVAL_DEBUG_REASONS_FILE,
     ASK_EVAL_ENABLED,
     ASK_EVAL_MAX_ENTRIES,
+    ASK_EVAL_PENALIZE_AMBIGUOUS,
     ASK_EVAL_RATE_LIMIT_SECONDS,
     ASK_EVAL_TIMEOUT_SECONDS,
-    ASK_EVAL_TPM_BUDGET,
     ASK_EVAL_TTL_SECONDS,
     GROQ_API_KEY,
     LLM_MODEL,
@@ -50,7 +50,14 @@ from services.repository_qa import (  # noqa: E402
     RepositoryQATimeout,
     RepositoryQAUnavailable,
     _is_groq_error,
+    _log_provider_failure,
     _provider_exception,
+)
+from services.token_limiter import (  # noqa: E402
+    LimiterCancelled,
+    LimiterTimeout,
+    TokenLimiter,
+    shared_token_limiter,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,75 +113,33 @@ class AskEvaluationUnavailable(AskEvaluationError):
     default_message = "AI evaluation is temporarily unavailable."
 
 
-class _TokenLimiter:
-    """Shared in-process sliding 60-second token budget.
+class AskEvaluationCancelled(AskEvaluationError):
+    """The client disconnected or a newer Ask made this evaluation stale."""
 
-    Ask records the actual tokens of its answer call here; the judge reserves
-    an estimate before each call and then settles it to the actual usage.
-    """
+    status_code = 409
+    reason = "eval_cancelled"
+    retryable = True
+    default_message = (
+        "This evaluation was stopped because a new question started. "
+        "Evaluate the new answer instead."
+    )
 
-    WINDOW_SECONDS = 60
 
-    def __init__(self, budget: int, clock=None, sleeper=None):
-        self.budget = int(budget)
-        self._events: deque[list] = deque()
-        self._lock = threading.Lock()
-        self._clock = clock or time.monotonic
-        self._sleeper = sleeper or time.sleep
+# Kept as an alias so older call sites/tests keep importing it. The real
+# implementation is shared with Ask (services/token_limiter.py).
+_TokenLimiter = TokenLimiter
 
-    def _prune(self, now: float) -> None:
-        while self._events and self._events[0][0] <= now - self.WINDOW_SECONDS:
-            self._events.popleft()
 
-    def _used(self) -> int:
-        return sum(int(event[1]) for event in self._events)
+class _EvaluationAbandoned(Exception):
+    """Internal: the client went away or a newer Ask superseded this run."""
 
-    def record(self, tokens: int | None) -> None:
-        """Record already-spent tokens (never waits)."""
-        if not tokens or tokens <= 0:
-            return
-        with self._lock:
-            now = self._clock()
-            self._prune(now)
-            self._events.append([now, int(tokens)])
 
-    def reserve(self, tokens: int, deadline: float | None = None):
-        """Block until `tokens` fit in the window, then reserve the estimate.
+class _JudgeRetry(Exception):
+    """Internal: retry the judge call once after this many seconds."""
 
-        Returns the reservation event so the caller can settle it to the real
-        usage after the provider call. Raises RepositoryQATimeout if waiting
-        would pass the evaluation deadline.
-        """
-        estimate = max(0, int(tokens))
-        while True:
-            with self._lock:
-                now = self._clock()
-                self._prune(now)
-                if (
-                    self.budget <= 0
-                    or not self._events
-                    or self._used() + estimate <= self.budget
-                ):
-                    event = [now, estimate]
-                    self._events.append(event)
-                    return event
-                wait = self.WINDOW_SECONDS - (now - self._events[0][0]) + 0.05
-            wait = max(0.05, wait)
-            if deadline is not None and self._clock() + wait > deadline:
-                raise RepositoryQATimeout()
-            # Sleep in short slices when a deadline exists so a timeout can
-            # abort promptly; otherwise wait for the oldest event to expire.
-            self._sleeper(min(wait, 1.0) if deadline is not None else wait)
-
-    def settle(self, event, actual_tokens: int | None) -> None:
-        if event is None:
-            return
-        with self._lock:
-            event[1] = max(0, int(actual_tokens or 0))
-
-    def clear(self) -> None:
-        with self._lock:
-            self._events.clear()
+    def __init__(self, retry_after: float):
+        self.retry_after = max(0.0, float(retry_after))
+        super().__init__(self.retry_after)
 
 
 class _EvalStore:
@@ -287,9 +252,13 @@ def _message_text(response) -> str:
     return str(content or "")
 
 
-def _build_judge_llm(DeepEvalBaseLLM, limiter: _TokenLimiter, deadline: float):
+def _build_judge_llm(
+    DeepEvalBaseLLM, limiter: _TokenLimiter, deadline: float, stats: dict,
+    should_stop=None,
+):
     """Create the Groq judge class lazily (so deepeval is never imported at
-    module load time)."""
+    module load time). `stats` collects numbers only (call count, total
+    tokens and how many calls reported usage); nothing else is recorded."""
 
     class GroqJudgeLLM(DeepEvalBaseLLM):
         def __init__(self):
@@ -314,65 +283,89 @@ def _build_judge_llm(DeepEvalBaseLLM, limiter: _TokenLimiter, deadline: float):
             return LLM_MODEL
 
         def _sleep_with_deadline(self, seconds: float) -> None:
-            remaining = max(0.0, deadline - time.monotonic())
-            if remaining <= 0:
-                raise RepositoryQATimeout()
-            time.sleep(min(seconds, remaining))
+            end = time.monotonic() + max(0.0, float(seconds))
+            while True:
+                self._check_stop()
+                now = time.monotonic()
+                if now > deadline:
+                    raise RepositoryQATimeout()
+                remaining = min(end, deadline) - now
+                if remaining <= 0:
+                    return
+                # Short slices so an abort is noticed within about one second
+                # even during a long provider retry wait.
+                time.sleep(min(remaining, 1.0))
+
+        def _check_stop(self) -> None:
+            if should_stop is not None and should_stop():
+                raise _EvaluationAbandoned()
+
+        def _reserve(self, estimated: int):
+            try:
+                return limiter.reserve_for_eval(
+                    estimated, deadline=deadline, should_stop=should_stop,
+                )
+            except LimiterTimeout:
+                raise RepositoryQATimeout() from None
+            except LimiterCancelled:
+                raise _EvaluationAbandoned() from None
 
         def _invoke(self, prompt: str) -> str:
+            self._check_stop()
             if time.monotonic() > deadline:
                 raise RepositoryQATimeout()
 
             estimated = max(1, len(prompt) // 4 + 400)
-            reservation = limiter.reserve(estimated, deadline=deadline)
+            reservation = self._reserve(estimated)
+            self._check_stop()
 
-            def _call():
-                return self.model.invoke(prompt)
+            def _call(attempt: int):
+                stats["calls"] += 1
+                try:
+                    return self.model.invoke(prompt)
+                except Exception as exc:
+                    if not _is_groq_error(exc):
+                        logger.warning(
+                            "Ask evaluation judge call failed (reason=ai_unavailable)"
+                        )
+                        raise RepositoryQAUnavailable() from None
+                    mapped = _provider_exception(exc)
+                    _log_provider_failure("judge", mapped, attempt)
+                    if mapped.reason == "ai_rate_limited":
+                        if mapped.retry_after_seconds is None:
+                            mapped.retry_after_seconds = 60
+                        if mapped.retry_after_seconds <= 60 and attempt == 1:
+                            logger.info(
+                                "Ask evaluation judge retrying (attempt=2 "
+                                "reason=ai_rate_limited retry_after=%s)",
+                                mapped.retry_after_seconds,
+                            )
+                            raise _JudgeRetry(
+                                mapped.retry_after_seconds
+                            ) from None
+                    raise mapped from None
 
             try:
                 try:
-                    response = _call()
-                except Exception as exc:
-                    if not _is_groq_error(exc):
-                        logger.warning("Ask evaluation judge call failed (reason=ai_unavailable)")
-                        raise RepositoryQAUnavailable() from None
-                    mapped = _provider_exception(exc)
-                    retry_after = mapped.retry_after_seconds
-                    if mapped.reason == "ai_rate_limited" and retry_after is not None:
-                        if retry_after > 60:
-                            raise mapped from None
-                        logger.info(
-                            "Ask evaluation judge rate limited; retrying once "
-                            "(retry_after=%s)", retry_after,
-                        )
-                        self._sleep_with_deadline(retry_after)
-                        # The rejected call spent nothing; reserve again for
-                        # the retry so every call waits on the shared budget.
-                        limiter.settle(reservation, 0)
-                        reservation = limiter.reserve(estimated, deadline=deadline)
-                        try:
-                            response = _call()
-                        except Exception as retry_exc:
-                            if not _is_groq_error(retry_exc):
-                                raise RepositoryQAUnavailable() from None
-                            raise _provider_exception(retry_exc) from None
-                    else:
-                        # Daily limits and other errors stop immediately.
-                        if (
-                            mapped.reason == "ai_rate_limited"
-                            and mapped.retry_after_seconds is None
-                        ):
-                            mapped.retry_after_seconds = 60
-                        raise mapped from None
+                    response = _call(1)
+                except _JudgeRetry as retry:
+                    self._sleep_with_deadline(retry.retry_after)
+                    self._check_stop()
+                    # The rejected call spent nothing; reserve again for the
+                    # retry so every call waits on the shared budget.
+                    limiter.settle(reservation, 0)
+                    reservation = self._reserve(estimated)
+                    response = _call(2)
+                self._check_stop()
                 total = _usage_total(response)
                 limiter.settle(reservation, total)
                 if total:
-                    logger.info(
-                        "Ask evaluation judge call usage (total=%d)", total,
-                    )
+                    stats["tokens"] += int(total)
+                    stats["usage_calls"] += 1
                 return _message_text(response)
             except RepositoryQAError:
-                # Keep the estimate as a conservative charge on failure.
+                raise
+            except _EvaluationAbandoned:
                 raise
 
         def generate(self, prompt, *args, **kwargs):
@@ -388,22 +381,36 @@ def _build_judge_llm(DeepEvalBaseLLM, limiter: _TokenLimiter, deadline: float):
 
 class _AskEvaluationService:
     def __init__(self):
-        self.limiter = _TokenLimiter(ASK_EVAL_TPM_BUDGET)
+        # Shared with Ask: Ask reserves/settles its own calls here.
+        self.limiter = shared_token_limiter
         self.store = _EvalStore(ASK_EVAL_TTL_SECONDS, ASK_EVAL_MAX_ENTRIES)
         self._busy = threading.Lock()
         self._user_lock = threading.Lock()
         self._user_last: dict[int, float] = {}
+        # Per-user Ask generation counter. An evaluation records the value it
+        # started from and stops as soon as a newer Ask exists.
+        self._ask_lock = threading.Lock()
+        self._ask_generation: dict[int, int] = {}
+
+    # ── Ask priority / abandonment ──────────────────────────────────
+
+    def note_ask_started(self, user_id: int) -> None:
+        with self._ask_lock:
+            self._ask_generation[user_id] = (
+                self._ask_generation.get(user_id, 0) + 1
+            )
+
+    def ask_generation(self, user_id: int) -> int:
+        with self._ask_lock:
+            return self._ask_generation.get(user_id, 0)
+
+    def _newer_ask_started(self, user_id: int, started_at: int) -> bool:
+        return self.ask_generation(user_id) > started_at
 
     # ── token creation (called from Ask) ─────────────────────────────
 
     def create_token(self, question: str, answer_prose: str, retrieval_context: list) -> str:
         return self.store.create(question, answer_prose, retrieval_context)
-
-    def record_answer_usage(self, response) -> None:
-        try:
-            self.limiter.record(_usage_total(response))
-        except Exception:
-            pass
 
     # ── evaluation ───────────────────────────────────────────────────
 
@@ -435,20 +442,26 @@ class _AskEvaluationService:
         except Exception:
             logger.warning("Ask evaluation debug reason could not be written")
 
-    def _run_with_lock(self, entry: dict, deadline: float) -> dict:
+    def _run_with_lock(self, entry: dict, deadline: float, should_stop=None) -> dict:
         if not self._busy.acquire(blocking=False):
             raise AskEvaluationInProgress()
         try:
-            return self._run_evaluation(entry, deadline)
+            return self._run_evaluation(entry, deadline, should_stop)
         finally:
             self._busy.release()
 
-    def _run_evaluation(self, entry: dict, deadline: float) -> dict:
+    def _run_evaluation(self, entry: dict, deadline: float, should_stop=None) -> dict:
         if time.monotonic() > deadline:
             raise RepositoryQATimeout()
+        if should_stop is not None and should_stop():
+            raise _EvaluationAbandoned()
 
         loaded = _load_deepeval()
-        judge = _build_judge_llm(loaded["DeepEvalBaseLLM"], self.limiter, deadline)
+        stats = {"calls": 0, "tokens": 0, "usage_calls": 0}
+        judge = _build_judge_llm(
+            loaded["DeepEvalBaseLLM"], self.limiter, deadline, stats,
+            should_stop=should_stop,
+        )
         test_case = loaded["LLMTestCase"](
             input=entry["question"],
             actual_output=_strip_citation_markers(entry["answer_prose"]),
@@ -462,36 +475,53 @@ class _AskEvaluationService:
         scores: dict[str, float] = {}
         failed: list[str] = []
 
-        for name in _METRIC_NAMES:
-            if time.monotonic() > deadline:
-                raise RepositoryQATimeout()
-            try:
-                metric = metric_classes[name](
-                    model=judge,
-                    threshold=0.5,
-                    async_mode=False,
-                    strict_mode=False,
-                    include_reason=ASK_EVAL_DEBUG_REASONS,
-                )
-                score = metric.measure(
-                    test_case,
-                    _show_indicator=False,
-                    _log_metric_to_confident=False,
-                )
-                scores[name] = float(score)
-                if ASK_EVAL_DEBUG_REASONS:
-                    self._write_debug_reason(name, getattr(metric, "reason", None))
-                logger.info("Ask evaluation metric complete (metric=%s)", name)
-            except RepositoryQAError:
-                # Provider/timeout/daily errors are not partial results.
-                raise
-            except Exception as exc:
-                if _is_groq_error(exc):
-                    raise _provider_exception(exc) from None
-                failed.append(name)
-                logger.warning(
-                    "Ask evaluation metric failed (metric=%s reason=metric_failed)", name
-                )
+        try:
+            for name in _METRIC_NAMES:
+                if should_stop is not None and should_stop():
+                    raise _EvaluationAbandoned()
+                if time.monotonic() > deadline:
+                    raise RepositoryQATimeout()
+                try:
+                    metric_kwargs = {
+                        "model": judge,
+                        "threshold": 0.5,
+                        "async_mode": False,
+                        "strict_mode": False,
+                        "include_reason": ASK_EVAL_DEBUG_REASONS,
+                    }
+                    if name == "faithfulness":
+                        # "idk" claim verdicts count as unfaithful by default.
+                        metric_kwargs["penalize_ambiguous_claims"] = (
+                            ASK_EVAL_PENALIZE_AMBIGUOUS
+                        )
+                    metric = metric_classes[name](**metric_kwargs)
+                    score = metric.measure(
+                        test_case,
+                        _show_indicator=False,
+                        _log_metric_to_confident=False,
+                    )
+                    scores[name] = float(score)
+                    if ASK_EVAL_DEBUG_REASONS:
+                        self._write_debug_reason(name, getattr(metric, "reason", None))
+                    logger.info("Ask evaluation metric complete (metric=%s)", name)
+                except RepositoryQAError:
+                    # Provider/timeout/daily errors are not partial results.
+                    raise
+                except Exception as exc:
+                    if _is_groq_error(exc):
+                        raise _provider_exception(exc) from None
+                    failed.append(name)
+                    logger.warning(
+                        "Ask evaluation metric failed (metric=%s reason=metric_failed)",
+                        name,
+                    )
+        finally:
+            # Numbers only: how many judge calls were made and the tokens the
+            # provider reported. Never log prompts, answers or reasons here.
+            logger.info(
+                "Ask evaluation judge usage (calls=%d usage_calls=%d total_tokens=%d)",
+                stats["calls"], stats["usage_calls"], stats["tokens"],
+            )
 
         if not scores:
             raise RepositoryQAUnavailable()
@@ -506,7 +536,10 @@ class _AskEvaluationService:
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    async def evaluate(self, eval_token: str, user_id: int, db) -> dict:
+    async def evaluate(
+        self, eval_token: str, user_id: int, db,
+        disconnected=None,
+    ) -> dict:
         if not ASK_EVAL_ENABLED:
             raise AskEvaluationUnavailable()
 
@@ -522,12 +555,28 @@ class _AskEvaluationService:
             raise AskEvaluationInProgress()
         self._check_user_rate(user_id)
 
+        started_at = self.ask_generation(user_id)
+
+        def should_stop() -> bool:
+            try:
+                if disconnected is not None and disconnected():
+                    return True
+            except Exception:
+                pass
+            return self._newer_ask_started(user_id, started_at)
+
         deadline = time.monotonic() + ASK_EVAL_TIMEOUT_SECONDS
         try:
             result = await asyncio.wait_for(
-                asyncio.to_thread(self._run_with_lock, entry, deadline),
+                asyncio.to_thread(
+                    self._run_with_lock, entry, deadline, should_stop,
+                ),
                 timeout=ASK_EVAL_TIMEOUT_SECONDS,
             )
+        except _EvaluationAbandoned:
+            # Partial results are discarded and nothing is stored.
+            logger.info("Ask evaluation stopped (reason=eval_cancelled)")
+            raise AskEvaluationCancelled() from None
         except asyncio.TimeoutError:
             logger.warning("Ask evaluation timed out (reason=ai_timeout)")
             raise RepositoryQATimeout() from None

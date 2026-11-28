@@ -17,7 +17,7 @@ cffi==2.1.1
 charset-normalizer==3.5.0
 chroma-hnswlib==0.7.6
 chromadb==0.5.23
-click==8.4.2
+click==8.3.3
 colorama==0.4.6
 coloredlogs==15.0.1
 cryptography==50.0.0
@@ -121,7 +121,7 @@ pytest-repeat==0.9.4
 pytest-rerunfailures==16.7
 pytest-xdist==3.8.0
 python-dateutil==2.9.0.post0
-python-dotenv==1.0.1
+python-dotenv==1.2.4
 python-jose==3.3.0
 python-multipart==0.0.9
 PyYAML==6.0.3
@@ -129,7 +129,7 @@ regex==2026.7.19
 requests==2.34.2
 requests-oauthlib==2.0.0
 requests-toolbelt==1.0.0
-rich==15.0.0
+rich==14.3.4
 rsa==4.9.1
 sentry-sdk==2.75.0
 shellingham==1.5.4

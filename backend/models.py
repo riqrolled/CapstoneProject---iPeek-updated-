@@ -44,6 +44,11 @@ class User(Base):
     role = Column(Enum(RoleEnum), nullable=False, default=RoleEnum.student)
     department = Column(String(100), nullable=True)
     contact = Column(String(50), nullable=True)
+    # Terms acceptance is recorded for self-registered accounts only:
+    # admin-created and pre-existing users keep NULL. Never returned by any
+    # response model.
+    terms_accepted_at = Column(DateTime(timezone=True), nullable=True)
+    terms_version = Column(String(16), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     # Soft-delete flag — NEVER delete user rows (institutional record-keeping).
     # False = deactivated: cannot log in, hidden from the default user list,

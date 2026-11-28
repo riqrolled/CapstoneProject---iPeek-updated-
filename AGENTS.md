@@ -20,6 +20,11 @@ the only LLM. SMTP is used for OTP and generated-password emails.
 - Registration requires students to pick a seeded college: an unresolved
   `department` is a 400, and only the canonical college name is stored.
   Librarians are exempt (they are not tied to a college).
+- Self-registration requires `accepted_terms: true` (missing/false is a 422 in
+  the shared `{"detail": [...]}` shape) and stores `terms_accepted_at` (UTC) and
+  `terms_version` (`"1"`) on the user row at registration only. Admin-created
+  and pre-existing users keep both columns NULL, and neither field is ever
+  returned in a response or logged.
 - Password recovery is self-service by email OTP only, which emails a newly generated
   password. There is no admin password reset and no refresh token: POST /auth/refresh
   only slides a still-valid token for an active user (rate-limited); JWT lifetime comes
@@ -69,12 +74,22 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   uses the user's question for the answer and skips the resolver. With context,
   the resolver may return `clarify` only for a genuine follow-up (pronouns,
   `again`, `that one`, `compare them`, `the second paper`) or a question with no
-  topic; a self-contained question with two or more content words and no
-  follow-up marker is forced to `new_topic` by a server-side guard and searched.
+  topic. `topic_changed` is decided by subject, not wording: only an unrelated
+  subject (or the first question) is a new topic; a self-contained question on
+  the same subject or its papers/aspects (methods, results, limitations,
+  applications, "these researches", "compare them") is not a topic change. A
+  self-contained question is searched even when context exists, but that wording
+  only keeps `resolved_query` as the user's original question, trimmed, with no
+  added words; it never decides `topic_changed`. Only genuine follow-ups are
+  rewritten.
   ASK_QUERY_REWRITE is on by default: the rewrite call returns a short topic
   phrase followed by up to two expansions, retrieval uses those, each chunk is
-  reranked against every rewrite query and keeps its best logit, and a rewrite
-  failure falls back silently to the original question. Paper relevance is the
+  reranked against every rewrite query and keeps its best logit, and a
+  parse-only rewrite failure falls back silently to the original question. A
+  rewrite failure caused by a Groq 429/timeout must never look like
+  `no_relevant_research`: Ask retries the rewrite once after the provider wait
+  (capped at 20 s) and then returns typed `ai_rate_limited` with
+  `retry_after_seconds`. Paper relevance is the
   maximum reranker logit over its chunks, gated by ASK_MIN_RERANK_SCORE and
   capped by ASK_MAX_PAPERS; cosine is only the SEARCH_MIN_SCORE retrieval floor
   and a tie-breaker. ASK_MIN_RERANK_SCORE is read from the environment at
@@ -82,22 +97,63 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   returns `no_relevant_research` without an answer call. Displayed scores are a
   sigmoid relevance estimate, not a probability of correctness. Only fully
   answered results are cached.
+  Ask registers its rewrite, resolver and answer calls with the shared
+  in-process 60 s token limiter (`services/token_limiter.py`,
+  ASK_EVAL_TPM_BUDGET) and has priority over evaluation: before calling Groq it
+  waits up to 20 s for room for a full Ask (ASK_EVAL_RESERVE_TOKENS) and
+  otherwise returns typed `ai_rate_limited` instead of calling Groq.
+  The judge may reserve only while no Ask is in flight and only if a full Ask
+  reserve stays free; evaluation may wait, Ask must not. The reserve is clamped
+  to `ASK_EVAL_TPM_BUDGET - ASK_EVAL_MAX_CALL_TOKENS` (defaults 6500, 2500,
+  3500) so one judge call always fits an empty window; startup logs one
+  numbers-only WARNING if the configured values make evaluation impossible. A
+  waiting judge polls for a client disconnect or a newer Ask from the same user
+  about once per second and abandons without storing anything.
   Reasoning (ASK_REASONING_EFFORT) is never returned, stored or logged. Ask
   uses query rewriting and reasoning only as server-side pipeline steps and
   remains single-turn on the server: the bounded request context is its only
   memory, and no conversation history is persisted.
-- The same answer call emits strict JSON SUMMARY/GAP/RECOMMENDATION rows for
+- A comparison table is generated only when `topic_changed` is true or the
+  request has no context (the first question). A same-topic follow-up uses an
+  answer-only prompt with no TABLE_JSON instructions and no table retry, returns
+  `status: answered`, `table: null`, `table_notice: null` and
+  `table_skipped: true` (never `partial`). When a table is requested, the same
+  answer call emits strict JSON SUMMARY/GAP/RECOMMENDATION rows for
   every paper that passed the relevance gate. The server validates ids and
   cells, fills skipped papers with "Not stated in the retrieved excerpts.",
   drops rows whose three cells are all that placeholder unless the answer cites
   the paper, caps cells at 60 words, sorts rows by relevance and never
-  HTML-processes text. If no rows remain the result is `no_relevant_research`.
+  HTML-processes text. A short topic or open "what is known about X" question
+  is summarized from the excerpts (applications, methods, results), and
+  `INSUFFICIENT_EVIDENCE` is used only when none of the excerpts relate to the
+  topic. If no rows remain the result is `no_relevant_research`, but only when
+  every row is all-placeholder and uncited; that path logs papers passing the
+  gate, rows built and rows supported (numbers only).
   One malformed JSON retry is allowed; then the answer still returns with
-  `table: null` and a `table_notice`. Successful answers carry a `disclaimer`.
+  `table: null` and a `table_notice`. Each invalid/missing table block logs one
+  numbers-only WARNING with the failure type (`missing_marker`,
+  `json_parse_error`, `schema_mismatch` or `truncated`), the completion cap and
+  the output token count. ASK_MAX_COMPLETION_TOKENS defaults to 4096 so a
+  reasoning + table response is less likely to hit `finish_reason=length`.
+  Successful answers carry a `disclaimer`. Every Ask summary log line includes
+  `table=generated|skipped` and the answer output token count (numbers only).
   Ask outcomes are honest and specific: `status` distinguishes an empty
   repository from insufficient evidence and from a partial answer, and failures
   use the typed `reason`/`retryable`/`retry_after_seconds` contract rather than
   a generic error.
+- Same-topic follow-ups pin retrieval to the papers cited by the latest
+  same-topic context exchange (validated, still-approved ids that pass the
+  current college/year filters). Pinned retrieval searches each pinned paper
+  separately with queries built from the asked aspect plus the conversation
+  topic (methods → methodology, research design, procedure, tools, instruments,
+  data collection; also results, limitations, applications). The reranker only
+  orders chunks: it must not gate pinned papers. Keep up to 3 chunks per pinned
+  paper within the normal excerpt budget, use the answer-only prompt with no
+  table (`table_skipped: true`), and name plainly any pinned paper whose
+  excerpts do not describe the asked aspect; never invent. A new topic, an
+  explicit compare, empty/expired context, or no still-approved valid id falls
+  back to normal retrieval and the existing table rules. Log
+  `pinned_papers=n`, `pinned_excerpts=n`, `mode=pinned|normal` (numbers only).
 - Completed work: Ask, the watermarked reader, the student/librarian role model,
   and removal of active kiosk functionality follow the scope and auth rules above.
 - Historical verification counts (not permanent expected values): reindex completed
@@ -130,22 +186,52 @@ the only LLM. SMTP is used for OTP and generated-password emails.
 - The answer prompt states that only approved repository research is visible and
   forbids inventing sources; the answer model must emit `INSUFFICIENT_EVIDENCE` when
   the excerpts cannot answer, and the server turns that into the stable message.
+  Every finding/result/number sentence must end with its excerpt `[n]`; sentences
+  without a supporting excerpt, and uncited general or "common challenges"
+  statements, are left out.
+- Chunks that are mostly bibliography (References/Bibliography/Appendix heading,
+  numbered citation lines, DOIs, "Retrieved from", "et al." or URLs) are excluded
+  from the excerpts sent to the answer call and the judge; the removed/total count
+  is logged numbers-only. `ASK_SKIP_REFERENCE_CHUNKS` (default true) can disable it.
 - Unresolved finding: the earlier empty-index claim is not established; the
   pre-reindex backup contained 75 sources and 16,031 chunks.
 - Pending verification: confirm the citation fix through the live Ask endpoint with
   the original query; isolated tests do not establish end-to-end behavior. Reconcile
   the earlier empty-index claim with the populated pre-reindex backup.
-- Librarian-only Ask evaluation is opt-in: an answered/partial response may carry a
-  short-lived in-memory eval_token (15 minutes, max 200 entries). Students never get
-  eval fields. Evaluated text lives only in memory; the `ask_evaluations` table stores
-  scores only (no question, answer, excerpts or reasons) and has RLS enabled.
-- DeepEval is imported lazily inside the evaluate path; telemetry/dotenv are disabled
-  before import and CONFIDENT_API_KEY is never set. Judge reasons, answers, excerpts
-  and prompts are never logged, returned or stored. Local `.deepeval` artifacts are
-  gitignored. Only Ask answer-evaluation needs deepeval.
+- Librarian-only Ask evaluation is opt-in: an answered/partial `POST /search/ask`
+  response may carry `eval_token` and `eval_available: true` (15 minutes, max 200
+  entries); students never get eval fields. `POST /search/ask/evaluate` accepts only
+  `{eval_token}` and returns 403 `forbidden_role` for students. Evaluated text
+  (question, answer prose, excerpts) lives only in the bounded in-memory store for
+  librarians; the `ask_evaluations` table stores scores only (`faithfulness`,
+  `answer_relevancy`, `judge`, `model`, `evaluated_at` — no question, answer,
+  excerpts or reasons) and has RLS enabled.
+- DeepEval is pinned `deepeval==3.9.9` and imported lazily inside the evaluate path;
+  telemetry/dotenv are disabled before import and CONFIDENT_API_KEY is never set.
+  Judge reasons, answers, excerpts and prompts are never logged, returned or stored;
+  only reason codes, lengths, judge call counts and token totals are logged. Local
+  `.deepeval` artifacts are gitignored. Only Ask answer-evaluation needs deepeval.
+  `ASK_EVAL_PENALIZE_AMBIGUOUS` (default true) sets
+  `FaithfulnessMetric(penalize_ambiguous_claims=...)`, so `idk` claim verdicts count
+  as unfaithful; it changes scoring only, not prompts or call/token counts.
+  An evaluation stops between judge calls when the client disconnects or a newer Ask
+  from the same user exists; partial results are discarded, nothing is stored, and
+  the response is 409 `eval_cancelled`.
+  Frontend contract: `docs/frontend_wiring_ask_evaluation.md`; cost:
+  `docs/ask_token_cost.md`.
+- Application loggers must print at INFO to the uvicorn console. A Groq rate
+  limit/timeout logs exactly one WARNING with numeric/code fields only — which call
+  (`resolver`, `rewrite`, `answer`, `judge`), reason code, `retry_after_seconds`,
+  attempt number — never question, answer, excerpt or judge text. One numbers-only
+  Ask summary line carries `rewrite_used` and the reason code. `GET /health` returns
+  `{"status":"ok"}` with no auth and no data.
 
 ## Reference files
 backend/bulk_ingest.py loads archive PDFs, with the folder name deciding the college.
+backend/check_eval_judge.py is the offline judge sanity check (three fixed cases,
+same Faithfulness/AnswerRelevancy metrics); run it with the backend stopped. It
+prints numbers only; per-claim `yes`/`no`/`idk` and per-statement verdict texts go
+only to the temp debug reasons file.
 check_users.py, cleanup_users.py and fix_approved_filepaths.py were removed — do not
 recreate them (storage keys come from safe_object_key() only).
 

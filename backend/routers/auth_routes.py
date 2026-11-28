@@ -1,5 +1,6 @@
 import logging
 import re
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -31,6 +32,10 @@ logger = logging.getLogger(__name__)
 # Identical for unknown, deactivated and existing accounts so the endpoint
 # can never be used to discover which addresses have an account.
 RESET_REQUEST_MESSAGE = "If the account exists, a code was sent."
+
+# Stored on users.terms_version for self-registered accounts only. Bump this
+# when the terms text changes; it is never returned by the API.
+CURRENT_TERMS_VERSION = "1"
 
 
 @router.get("/colleges", response_model=list[CollegeRefOut])
@@ -95,6 +100,11 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
     Students MUST pick a known college: `department` has to resolve to one
     of the seeded colleges (GET /auth/colleges) or the request is a 400.
     Librarians are not tied to a college and are exempt.
+
+    `accepted_terms` must be explicitly true (missing or false is a 422); the
+    acceptance timestamp and version are stored on the user row and are never
+    returned or logged. Admin-created accounts bypass this flow and keep both
+    columns NULL.
     """
     try:
         role = determine_role_from_email(user_in.email)
@@ -143,6 +153,8 @@ async def register(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
         # Canonical college name for students (validated above);
         # librarians may keep free text or nothing at all.
         department=department,
+        terms_accepted_at=datetime.now(timezone.utc),
+        terms_version=CURRENT_TERMS_VERSION,
     )
     db.add(user)
 

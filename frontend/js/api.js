@@ -380,6 +380,8 @@ function clearClientState() {
   _clearAliveCookie();
   _renderedNavState = null;
   _navIdentity = null;
+  // Pages can cancel requests that must not outlive the session (Ask eval).
+  try { window.dispatchEvent(new CustomEvent("ipeek:session-ended")); } catch {}
 }
 
 function apiLoginRedirect() {
@@ -570,13 +572,19 @@ async function apiVerifyOtp(email, code) {
   return d;
 }
 
-async function apiRegister({ email, fullname, department }) {
+async function apiRegister({ email, fullname, department, accepted_terms }) {
   // No "password" field is ever sent — the server generates one after
-  // OTP verification and emails it to the verified address.
+  // OTP verification and emails it to the verified address. The backend
+  // rejects a missing or false accepted_terms with a 422.
   const r = await _apiFetch(`${API_BASE}/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, fullname, department: department || null }),
+    body: JSON.stringify({
+      email,
+      fullname,
+      department: department || null,
+      accepted_terms: accepted_terms === true,
+    }),
   });
   const d = await r.json();
   if (!r.ok) throw new Error(d.detail || "Registration failed.");
@@ -853,6 +861,8 @@ async function _apiFetch(url, options = {}) {
   error.status = response.status;
   error.reason = data.reason;
   error.retryAfter = response.headers.get("Retry-After");
+  error.retryAfterSeconds = typeof data.retry_after_seconds === "number"
+    ? data.retry_after_seconds : null;
   throw error;
 }
 async function _apiJson(path, method = "GET", body, authenticated = true) {
@@ -950,6 +960,17 @@ function landingPage(me) {
 }
 const apiAskRepository = ({ query, college_id, year, context = [] }) =>
   _apiJson("/search/ask", "POST", { query, college_id, year, context });
+/* Librarian-only. The token is an opaque in-memory handle: callers must never
+   persist it, and the request can be aborted when its answer is replaced. */
+async function apiAskEvaluate(evalToken, signal) {
+  const response = await _apiFetch(`${API_BASE}/search/ask/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ..._authHeaders() },
+    body: JSON.stringify({ eval_token: evalToken }),
+    signal,
+  });
+  return response.json();
+}
 const apiDocumentById = async id => _mapResearch(await _apiJson(`/repository/${encodeURIComponent(id)}`));
 async function apiReaderInfo(id, signal) {
   const response = await _apiFetch(`${API_BASE}/repository/${encodeURIComponent(id)}/reader`, {

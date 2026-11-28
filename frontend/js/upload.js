@@ -302,8 +302,8 @@ function onConsentChange(el) {
   const hint = document.getElementById("consentHint");
   if (hint && el.checked) {
     hint.textContent = el.value === "true"
-      ? "After approval, other students may read your paper in the watermarked reader."
-      : "Other students cannot open the full paper. You and librarians retain reader access.";
+      ? "Approved students and librarians may read the full paper in the view-only reader."
+      : "Other students cannot open the full paper; you and librarians can still read it.";
     hint.classList.add("selected");
   }
 }

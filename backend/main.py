@@ -12,6 +12,7 @@ from slowapi.errors import RateLimitExceeded
 
 from database import init_db
 from config import ASK_MAX_PAPERS, ASK_MIN_RERANK_SCORE, CORS_ORIGINS
+from services.token_limiter import shared_token_limiter
 from routers import (
     admin_routes, ai_routes, auth_routes, notification_routes,
     research_routes, search_routes,
@@ -19,6 +20,18 @@ from routers import (
 
 logger = logging.getLogger(__name__)
 limiter = Limiter(key_func=get_remote_address)
+
+
+def _configure_logging() -> None:
+    """Ensure application loggers reach the uvicorn console at INFO."""
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+    elif root.level > logging.INFO or root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
 
 
 def _retry_after_seconds(detail: str) -> int:
@@ -65,10 +78,12 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def on_startup():
+    _configure_logging()
     logger.info(
         "Ask relevance gate active: ASK_MIN_RERANK_SCORE=%.4f ASK_MAX_PAPERS=%d",
         ASK_MIN_RERANK_SCORE, ASK_MAX_PAPERS,
     )
+    shared_token_limiter.log_eval_admission(logger)
     await init_db()
 
 
@@ -83,3 +98,9 @@ app.include_router(search_routes.router)
 @app.get("/")
 async def root():
     return {"message": "iPeek API is running"}
+
+
+@app.get("/health")
+async def health():
+    """Unauthenticated liveness probe; returns no application data."""
+    return {"status": "ok"}

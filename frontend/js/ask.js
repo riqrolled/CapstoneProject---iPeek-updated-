@@ -4,6 +4,15 @@
   const mobile = matchMedia('(max-width: 768px)');
   let busy = false, filtersLoading = false, filtersReady = false;
   let generation = 0, nextId = 0, selected = null, exchanges = [];
+  /* Librarian-only AI evaluation. The eval token stays in memory: it is never
+     saved, logged or placed in the URL, and its request is cancelled with the
+     answer it belongs to. */
+  let currentRole = null, metricsEl = null, metricsTicker = 0, activeEval = null;
+  const EVAL_TIMEOUT_MS = 240000;
+  const METRIC_INFO = {
+    faithfulness: 'Faithfulness estimates how much of the answer is supported by the retrieved excerpts.',
+    answer_relevancy: 'Answer relevancy estimates how directly the answer addresses your question.',
+  };
   /* Ask memory lives only in this tab's sessionStorage: draft, filters, the
      exchanges already shown and the scroll position. Nothing reaches the
      backend except the one POST /search/ask per question. */
@@ -77,6 +86,20 @@
     if (!rows.length) return null;
     return {columns: ['summary', 'gap', 'recommendation'], rows};
   }
+  function savedEval(evaluation) {
+    if (!evaluation || (evaluation.state !== 'evaluated' && evaluation.state !== 'partial')) return null;
+    const score = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+      ? value : null;
+    const faithfulness = score(evaluation.faithfulness);
+    const answerRelevancy = score(evaluation.answer_relevancy);
+    if (faithfulness === null && answerRelevancy === null) return null;
+    return {
+      state: faithfulness === null || answerRelevancy === null ? 'partial' : 'evaluated',
+      faithfulness, answer_relevancy: answerRelevancy,
+      judge: clipped(evaluation.judge, 40), model: clipped(evaluation.model, 80),
+      evaluated_at: clipped(evaluation.evaluated_at, 40),
+    };
+  }
   function savedResult(result) {
     if (!result || typeof result.answer !== 'string' || typeof result.found !== 'boolean'
       || !Array.isArray(result.citations)) return null;
@@ -106,7 +129,17 @@
       selected: selected ? selected.id : null,
       scroll: Math.max(0, Math.round(el('messages').scrollTop || 0)),
       exchanges: exchanges.filter(exchange => exchange.result).slice(-ASK_STATE_MAX_EXCHANGES)
-        .map(exchange => ({ request: savedRequest(exchange.request), result: savedResult(exchange.result) })),
+        .map(exchange => {
+          const result = savedResult(exchange.result);
+          // Scores only, and only for librarians: the eval token never leaves
+          // this page's memory and students store no evaluation fields.
+          return {
+            request: savedRequest(exchange.request),
+            result: currentRole === 'librarian'
+              ? { ...result, evaluation: savedEval(exchange.evaluation) }
+              : result,
+          };
+        }),
     };
   }
   function saveState() {
@@ -147,6 +180,8 @@
     state.exchanges.forEach(item => {
       const request = item?.request, result = savedResult(item?.result);
       if (!result || typeof request?.query !== 'string' || !request.query.trim()) return;
+      // A restored exchange shows the stored scores without a new request.
+      result.evaluation = currentRole === 'librarian' ? savedEval(item?.result?.evaluation) : null;
       entries.push({ request: savedRequest(request), result });
     });
     return {
@@ -175,8 +210,11 @@
     saved.exchanges.forEach(item => {
       const exchange = createExchange(Object.freeze(item.request));
       exchange.result = item.result;
+      exchange.evaluation = item.result.evaluation || null;
+      if (exchange.evaluation) ensureMetrics();
       renderAnswer(exchange, item.result);
     });
+    if (metricsEl) renderLatestMetrics();
     if (saved.draft) { el('askQuery').value = saved.draft; updateCount(); }
     restoredFilters = saved.filters;
     applySavedFilters();
@@ -233,6 +271,233 @@
       ? 'Answer ' + selected.id + ': ' + selected.request.query : '';
   }
   function selectAnswer(exchange) { selected = exchange; placeSources(); scheduleSave(); }
+  /* ── Librarian-only AI evaluation strip ─────────────────────────────── */
+  function latestExchange() { return exchanges.at(-1) || null; }
+  function clearMetricsTicker() {
+    if (metricsTicker) { clearInterval(metricsTicker); metricsTicker = 0; }
+  }
+  function ensureMetrics() {
+    if (currentRole !== 'librarian' || !el('conversationHeader')) return null;
+    if (!metricsEl) {
+      const strip = node('div', '', 'ask-metrics');
+      strip.id = 'askMetrics';
+      strip.setAttribute('role', 'group');
+      strip.setAttribute('aria-label', 'AI answer evaluation');
+      // Created only after the server confirms a librarian and returns a token.
+      el('conversationHeader').insertBefore(strip, el('newConversation'));
+      metricsEl = strip;
+    }
+    return metricsEl;
+  }
+  function removeMetrics() {
+    cancelEvaluation();
+    if (metricsEl) metricsEl.remove();
+    metricsEl = null;
+  }
+  function cancelEvaluation() {
+    clearMetricsTicker();
+    if (!activeEval) return;
+    const {exchange, controller} = activeEval;
+    activeEval = null;
+    try { controller.abort(); } catch { /* Already settled. */ }
+    if (exchange) {
+      exchange.evalRunning = false; exchange.evalAbort = null;
+      if (exchange.evaluation?.state === 'evaluating') exchange.evaluation = null;
+    }
+  }
+  function metricPercent(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+      ? Math.round(value * 100) + '%' : 'Not evaluated';
+  }
+  function metricItem(key, label, value) {
+    const item = node('span', '', 'ask-metrics-item');
+    const name = node('span', label, 'ask-metrics-name');
+    const info = node('button', 'i', 'ask-metrics-info');
+    info.type = 'button';
+    info.title = METRIC_INFO[key];
+    info.setAttribute('aria-label', label + ': ' + METRIC_INFO[key]);
+    name.append(info);
+    item.append(name, node('span', value, 'ask-metrics-value'));
+    return item;
+  }
+  function retryButton() {
+    const retry = node('button', 'Retry', 'btn btn-ghost btn-sm ask-metrics-retry');
+    retry.type = 'button';
+    retry.addEventListener('click', () => {
+      const exchange = latestExchange();
+      if (!exchange || !exchange.evalToken || exchange.evalRunning) return;
+      if (currentRole !== 'librarian') return;
+      runEvaluation(exchange, exchange.evalToken);
+    });
+    return retry;
+  }
+  function renderLatestMetrics() {
+    if (!metricsEl) return;
+    clearMetricsTicker();
+    metricsEl.replaceChildren();
+    const evaluation = latestExchange()?.evaluation || null;
+    const state = evaluation?.state || 'idle';
+    metricsEl.append(node('span', 'AI-judged', 'ask-metrics-judge'));
+    if (state === 'evaluating') {
+      metricsEl.append(
+        metricItem('faithfulness', 'Faithfulness', '…'),
+        metricItem('answer_relevancy', 'Answer relevancy', '…'),
+      );
+      const note = node('p', 'Evaluating...', 'ask-metrics-note');
+      metricsEl.append(note);
+      const startedAt = Number.isFinite(evaluation.startedAt) ? evaluation.startedAt : Date.now();
+      const tick = () => {
+        const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        // The elapsed hint only appears after 10 s; the note sets expectations.
+        note.textContent = seconds >= 10
+          ? 'Evaluating... ' + seconds + 's elapsed. This can take a minute or two.'
+          : 'Evaluating...';
+      };
+      tick();
+      metricsTicker = setInterval(tick, 1000);
+      return;
+    }
+    if (state === 'evaluated' || state === 'partial') {
+      metricsEl.append(
+        metricItem('faithfulness', 'Faithfulness', metricPercent(evaluation.faithfulness)),
+        metricItem('answer_relevancy', 'Answer relevancy', metricPercent(evaluation.answer_relevancy)),
+      );
+      const details = [evaluation.judge || 'AI-judged', evaluation.model].filter(Boolean).join(' · ');
+      if (details) {
+        const note = node('p', details, 'ask-metrics-note');
+        note.title = 'AI evaluation scores are judgments, not probabilities of correctness.';
+        metricsEl.append(note);
+      }
+      return;
+    }
+    if (state === 'countdown') {
+      const note = node('p', '', 'ask-metrics-note ask-metrics-message');
+      const retry = retryButton();
+      metricsEl.append(note, retry);
+      const target = Number.isFinite(evaluation.retryAt) ? evaluation.retryAt : Date.now();
+      const tick = () => {
+        const seconds = Math.max(0, Math.ceil((target - Date.now()) / 1000));
+        note.textContent = (evaluation.message || 'Please wait before retrying.') +
+          (seconds > 0 ? ' Retry in ' + seconds + 's.' : ' You can retry now.');
+        retry.disabled = seconds > 0;
+      };
+      tick();
+      metricsTicker = setInterval(tick, 1000);
+      return;
+    }
+    if (state === 'failure') {
+      metricsEl.append(node('p', evaluation.message || 'Evaluation failed. Please try again.',
+        'ask-metrics-note ask-metrics-message'));
+      if (evaluation.retry) metricsEl.append(retryButton());
+      return;
+    }
+    metricsEl.append(node('p', 'Not evaluated', 'ask-metrics-note'));
+  }
+  function evaluationFailure(error, controller) {
+    const reason = error?.reason || '';
+    const message = clipped(typeof error?.message === 'string' && error.message
+      ? error.message : 'Evaluation failed. Please try again.', 160);
+    if (reason === 'eval_expired') {
+      return {state: 'failure', message: 'Evaluation expired, ask again', retry: false};
+    }
+    if (reason === 'forbidden_role') {
+      return {state: 'failure', message: 'Evaluation is only available to librarians.', retry: false};
+    }
+    if (reason === 'eval_unavailable') {
+      return {state: 'failure', message: 'AI evaluation is temporarily unavailable.', retry: false};
+    }
+    if (reason === 'ai_daily_limit') {
+      return {state: 'failure', message: 'AI evaluation limit reached. Try again tomorrow.', retry: false};
+    }
+    const seconds = Number(
+      error?.retryAfterSeconds ?? error?.retryAfter ?? error?.retry_after_seconds,
+    );
+    if ((reason === 'ai_rate_limited' || reason === 'eval_in_progress' || reason === 'user_rate_limited')
+      && Number.isFinite(seconds) && seconds > 0) {
+      return {
+        state: 'countdown', message, retry: true,
+        retryAt: Date.now() + Math.round(seconds * 1000),
+      };
+    }
+    if (reason === 'ai_timeout' || controller?.didTimeout) {
+      return {state: 'failure', message: 'Evaluation timed out. Please try again later.', retry: true};
+    }
+    if (reason === 'ai_unavailable') {
+      return {state: 'failure', message: 'AI evaluation is temporarily unavailable. Please try again.', retry: true};
+    }
+    return {state: 'failure', message, retry: true};
+  }
+  function runEvaluation(exchange, token) {
+    if (currentRole !== 'librarian' || !exchange || !token || exchange.evalRunning) return;
+    if (!ensureMetrics()) return;
+    if (activeEval) cancelEvaluation();
+    exchange.evalRunning = true;
+    exchange.evalToken = token;
+    exchange.evaluation = {state: 'evaluating', startedAt: Date.now()};
+    if (exchange === latestExchange()) renderLatestMetrics();
+    const controller = new AbortController();
+    exchange.evalAbort = controller;
+    activeEval = {exchange, controller};
+    const timeout = setTimeout(() => {
+      controller.didTimeout = true;
+      controller.abort();
+    }, EVAL_TIMEOUT_MS);
+    apiAskEvaluate(token, controller.signal).then(data => {
+      if (controller.signal.aborted || currentRole !== 'librarian') return;
+      const score = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+        ? value : null;
+      const faithfulness = score(data?.faithfulness);
+      const answerRelevancy = score(data?.answer_relevancy);
+      if (faithfulness === null && answerRelevancy === null) {
+        const error = new Error('The AI evaluation returned no scores.');
+        error.reason = 'ai_unavailable'; throw error;
+      }
+      exchange.evaluation = {
+        state: faithfulness === null || answerRelevancy === null ? 'partial' : 'evaluated',
+        faithfulness, answer_relevancy: answerRelevancy,
+        judge: typeof data?.judge === 'string' ? data.judge : 'AI-judged',
+        model: typeof data?.model === 'string' ? data.model : '',
+        evaluated_at: typeof data?.evaluated_at === 'string' ? data.evaluated_at : '',
+      };
+      if (exchange === latestExchange()) renderLatestMetrics();
+      saveState();
+      announce('AI evaluation ready for answer ' + exchange.id + '.');
+    }).catch(error => {
+      // Cancelled for a new question/conversation: leave no late result.
+      if (controller.signal.aborted && !controller.didTimeout) return;
+      if (currentRole !== 'librarian') return;
+      if (error?.status === 401) { removeMetrics(); return; }
+      const input = controller.didTimeout
+        ? {reason: 'ai_timeout', message: 'Evaluation timed out. Please try again later.'}
+        : error;
+      exchange.evaluation = evaluationFailure(input, controller);
+      if (exchange === latestExchange()) renderLatestMetrics();
+      saveState();
+      announce('AI evaluation could not be completed.');
+    }).finally(() => {
+      clearTimeout(timeout);
+      exchange.evalRunning = false;
+      exchange.evalAbort = null;
+      if (activeEval?.controller === controller) activeEval = null;
+    });
+  }
+  function startEvaluation(exchange, data) {
+    if (currentRole !== 'librarian') return;
+    const token = typeof data?.eval_token === 'string' ? data.eval_token : '';
+    if (!token || data.eval_available !== true) {
+      if (metricsEl && exchange === latestExchange()) {
+        exchange.evaluation = null;
+        renderLatestMetrics();
+      }
+      return;
+    }
+    if (!ensureMetrics()) return;
+    exchange.evalToken = token;
+    if (exchange.evalStarted) return;
+    exchange.evalStarted = true;
+    runEvaluation(exchange, token);
+  }
+
   function sourceId(exchange, number) { return 'answer-' + exchange.id + '-source-' + number; }
   function cite(exchange, number) {
     selectAnswer(exchange);
@@ -387,12 +652,15 @@
     if (busy) return;
     busy = true;
     const revision = generation;
+    cancelEvaluation();
+    exchange.evalStarted = false; exchange.evalToken = null; exchange.evaluation = null;
     exchange.retry.hidden = true;
     exchange.answer.setAttribute('aria-busy', 'true');
     exchange.prose.replaceChildren(node('p', 'Searching approved research…', 'ask-loading'));
     exchange.table.replaceChildren();
     exchange.sources.replaceChildren(node('p', 'Sources will appear with the answer.', 'ask-note'));
     selectAnswer(exchange); controls(); announce('Finding answer ' + exchange.id + '.');
+    if (exchange === latestExchange()) renderLatestMetrics();
     try {
       const data = await apiAskRepository(exchange.request);
       if (revision !== generation) return;
@@ -402,16 +670,19 @@
       const follow = nearBottom();
       exchange.result = data;
       renderAnswer(exchange, data); placeSources();
+      startEvaluation(exchange, data);
       if (follow) followEnd();
       announce('Answer ' + exchange.id + ' ready. ' + data.citations.length + ' sources.');
     } catch (error) {
       if (revision !== generation) return;
       const follow = nearBottom();
+      exchange.evaluation = null;
       exchange.prose.replaceChildren(node('p', error.status === 500
         ? 'The repository could not answer right now. Please try again. If this continues, report POST /search/ask to the repository maintainer.'
         : error.message, 'ask-error'));
       exchange.sources.replaceChildren(node('p', 'Sources are unavailable because this request failed.', 'ask-note'));
       exchange.retry.hidden = error.status === 401 || error.status === 422;
+      if (exchange === latestExchange()) renderLatestMetrics();
       if (follow) followEnd();
       announce('Answer ' + exchange.id + ' could not be completed.');
     } finally {
@@ -433,6 +704,8 @@
     }
     const follow = !exchanges.length || nearBottom();
     setConversationLayout(true);
+    // A new question owns the strip: the previous evaluation is cancelled.
+    cancelEvaluation();
     let context = [];
     exchanges.forEach(previous => {
       if (!previous.result) return;
@@ -456,6 +729,7 @@
     }
   });
   el('newConversation').addEventListener('click', () => {
+    removeMetrics();
     clearAskState();
     generation++; exchanges = []; selected = null; nextId = 0;
     el('messages').replaceChildren(); el('sourceCards').replaceChildren();
@@ -506,6 +780,9 @@
   // Flush a pending debounced write before the page is left. The key itself dies
   // with the tab, so there is no pagehide clear (that would break reload restore).
   addEventListener('pagehide', saveState);
+  // A cancelled page or ended session must not leave an eval request running.
+  addEventListener('pagehide', cancelEvaluation);
+  window.addEventListener('ipeek:session-ended', removeMetrics);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveState(); });
   el('askButton').append(createUiIcon('arrow-right'));
   el('filterRetry').addEventListener('click', loadFilters);
@@ -514,6 +791,9 @@
     el('welcomeHeading').textContent = name ? 'Welcome back, ' + name : 'Welcome back';
     el('avatarEl').textContent = (me.full_name || me.username || '').slice(0, 2).toUpperCase();
     el('rolePill').textContent = me.role === 'librarian' ? 'Librarian' : 'Student';
+    currentRole = me.role === 'librarian' ? 'librarian' : 'student';
+    // Students never see the strip and never keep evaluation data.
+    if (currentRole !== 'librarian') removeMetrics();
     applyNav(me.role);
   }
   async function init() {

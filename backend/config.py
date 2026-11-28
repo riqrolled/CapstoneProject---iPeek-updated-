@@ -88,8 +88,17 @@ ASK_MAX_PAPERS = int(os.environ.get("ASK_MAX_PAPERS", "5"))
 # with ASK_REASONING_EFFORT when deeper reasoning is worth the tokens.
 ASK_REASONING_EFFORT = os.environ.get("ASK_REASONING_EFFORT", "low")
 # Reasoning tokens and the table rows count toward this cap; the single answer
-# call now returns the prose answer plus up to ASK_MAX_PAPERS table rows.
-ASK_MAX_COMPLETION_TOKENS = int(os.environ.get("ASK_MAX_COMPLETION_TOKENS", "3072"))
+# call now returns the prose answer plus up to ASK_MAX_PAPERS table rows. Raised
+# from 3072 because a reasoning + 5-row table response could hit finish_reason
+# "length" and lose the trailing TABLE_JSON block.
+ASK_MAX_COMPLETION_TOKENS = int(os.environ.get("ASK_MAX_COMPLETION_TOKENS", "4096"))
+# Drop chunks that are mostly bibliography/reference text from the excerpts
+# sent to the answer call and the librarian judge. Default on; disable if a
+# corpus legitimately puts findings in reference-looking numbered lines.
+ASK_SKIP_REFERENCE_CHUNKS = (
+    os.environ.get("ASK_SKIP_REFERENCE_CHUNKS", "true").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
 
 # Librarian-only AI evaluation of Ask answers (DeepEval + Groq judge).
 # Evaluation is opt-in per response via a short-lived in-memory eval_token.
@@ -99,6 +108,26 @@ ASK_EVAL_ENABLED = (
 )
 # Shared in-process sliding 60-second token budget (Groq is about 8K TPM).
 ASK_EVAL_TPM_BUDGET = int(os.environ.get("ASK_EVAL_TPM_BUDGET", "6500"))
+# Largest single judge call estimate (prompt estimate + completion) the judge
+# may need. Used to clamp the Ask reserve so an empty 60 s window can always
+# admit one judge call: effective_reserve <= budget - max_call.
+ASK_EVAL_MAX_CALL_TOKENS = int(
+    os.environ.get("ASK_EVAL_MAX_CALL_TOKENS", "3500")
+)
+# Tokens kept aside for a full Ask. The judge may only reserve tokens that
+# leave this much room, and Ask pacing waits for this much room before calling
+# Groq. Evaluation may wait; Ask must never wait behind it. The limiter clamps
+# this value to ASK_EVAL_TPM_BUDGET - ASK_EVAL_MAX_CALL_TOKENS so evaluation can
+# always start in an otherwise empty window.
+ASK_EVAL_RESERVE_TOKENS = int(os.environ.get("ASK_EVAL_RESERVE_TOKENS", "2500"))
+# Ask waits up to this long for a full-Ask slot before returning ai_rate_limited.
+ASK_PACING_MAX_WAIT_SECONDS = int(
+    os.environ.get("ASK_PACING_MAX_WAIT_SECONDS", "20")
+)
+# One retry after a provider-backed rewrite failure, capped to this many seconds.
+ASK_DEGRADED_RETRY_MAX_SECONDS = int(
+    os.environ.get("ASK_DEGRADED_RETRY_MAX_SECONDS", "20")
+)
 ASK_EVAL_TTL_SECONDS = int(os.environ.get("ASK_EVAL_TTL_SECONDS", "900"))
 ASK_EVAL_MAX_ENTRIES = int(os.environ.get("ASK_EVAL_MAX_ENTRIES", "200"))
 ASK_EVAL_TIMEOUT_SECONDS = int(os.environ.get("ASK_EVAL_TIMEOUT_SECONDS", "180"))
@@ -106,6 +135,13 @@ ASK_EVAL_TIMEOUT_SECONDS = int(os.environ.get("ASK_EVAL_TIMEOUT_SECONDS", "180")
 ASK_EVAL_RATE_LIMIT_SECONDS = int(os.environ.get("ASK_EVAL_RATE_LIMIT_SECONDS", "3"))
 ASK_EVAL_DEBUG_REASONS = (
     os.environ.get("ASK_EVAL_DEBUG_REASONS", "false").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+# Faithfulness scoring: count the judge's "idk" claim verdicts as unfaithful.
+# Default on so an invented/unsupported claim the judge is unsure about cannot
+# score as faithful. It changes scoring only, not prompts or call counts.
+ASK_EVAL_PENALIZE_AMBIGUOUS = (
+    os.environ.get("ASK_EVAL_PENALIZE_AMBIGUOUS", "true").strip().lower()
     not in {"0", "false", "no", "off"}
 )
 # Judge reasons are written ONLY here (when debug is on); never logged,

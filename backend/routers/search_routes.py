@@ -1,4 +1,7 @@
+import asyncio
+import contextlib
 import logging
+import threading
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
@@ -76,15 +79,34 @@ async def ask_repository(
 @router.post("/ask/evaluate")
 async def evaluate_ask(
     payload: AskEvaluateIn,
+    request: Request,
     current_user: User = Depends(require_role("student", "librarian")),
     db: AsyncSession = Depends(get_db),
 ):
     """Librarian-only AI evaluation of a previously answered Ask response."""
     if current_user.role.value != "librarian":
         return _error_response(AskEvaluationForbidden())
+
+    # The judge runs in a worker thread, so a disconnect is surfaced to it via
+    # a thread-safe flag polled between judge calls. Without this an abandoned
+    # browser request would keep spending the shared Groq budget.
+    disconnected = threading.Event()
+
+    async def _watch_disconnect() -> None:
+        try:
+            while not disconnected.is_set():
+                if await request.is_disconnected():
+                    disconnected.set()
+                    return
+                await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            pass
+
+    watcher = asyncio.create_task(_watch_disconnect())
     try:
         return await ask_evaluation_service.evaluate(
             payload.eval_token, current_user.id, db,
+            disconnected=disconnected.is_set,
         )
     except RepositoryQAError as error:
         logger.warning("Ask evaluation error (reason=%s)", error.reason)
@@ -92,3 +114,8 @@ async def evaluate_ask(
     except Exception:
         logger.error("Ask evaluation internal error (reason=internal_error)")
         return _error_response(RepositoryQAInternalError())
+    finally:
+        disconnected.set()
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher

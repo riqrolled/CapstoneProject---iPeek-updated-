@@ -29,8 +29,18 @@ class UserCreate(_EmailNormalizedBase):
     # ignored (Pydantic's default extra="ignore").
     fullname: str
     department: Optional[str] = None
+    # Required, no default: registration must carry an explicit acceptance.
+    # Missing (422 from FastAPI) or false (422 from the validator below).
+    accepted_terms: bool
     # No username field — the institutional email becomes the username
     # server-side. No role field — derived from the email domain.
+
+    @field_validator("accepted_terms")
+    @classmethod
+    def _must_accept_terms(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError("You must accept the terms to register.")
+        return v
 
 
 class UserOut(BaseModel):
@@ -364,6 +374,9 @@ class AskOut(BaseModel):
     # null when the strict JSON could not be built after one retry.
     table: Optional[AskTableOut] = None
     table_notice: Optional[str] = None
+    # True when the table was intentionally not requested because this was a
+    # same-topic follow-up. A skipped table is never a "partial" answer.
+    table_skipped: bool = False
     disclaimer: str = ""
 
 
