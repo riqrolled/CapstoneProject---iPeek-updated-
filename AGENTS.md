@@ -29,6 +29,14 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   password. There is no admin password reset and no refresh token: POST /auth/refresh
   only slides a still-valid token for an active user (rate-limited); JWT lifetime comes
   from ACCESS_TOKEN_EXPIRE_MINUTES in config.py.
+- A logged-in password change requires the current password AND an OTP emailed to the
+  account's own address (`POST /auth/change-password/request-otp`, then
+  `POST /auth/change-password`); the old `PUT /auth/password` route is removed. OTP
+  rows carry a purpose (`registration`, `password_reset`, `password_change`) and a code
+  for one purpose never works for another; a new request replaces only its own purpose.
+  A successful change keeps the caller's session and invalidates the user's older
+  in-memory tokens (no schema change); a forgot-password reset still leaves existing
+  JWTs valid until expiry. Never log or return OTPs, passwords or email text.
 - Users are soft-deleted only (is_active). Never hard-delete users or cascade-delete
   their research.
 

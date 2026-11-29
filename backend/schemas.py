@@ -89,9 +89,19 @@ class UserUpdate(BaseModel):
     department: Optional[str] = None
 
 
-class PasswordUpdate(BaseModel):
+class ChangePasswordOTPRequest(BaseModel):
+    """Logged-in step 1: prove the current password, then receive a code at
+    the account's own institutional email."""
+    current_password: str
+
+
+class ChangePasswordConfirm(BaseModel):
+    """Logged-in step 2: current password + code + new password. `otp` is
+    optional so an omitted/blank code maps to the stable `otp_required`
+    reason instead of a generic 422."""
     current_password: str
     new_password: str
+    otp: Optional[str] = None
 
 
 class Token(BaseModel):

@@ -1345,6 +1345,43 @@ select.form-input        { cursor: pointer; }
 
 .pw-label { font-size: 0.72rem; color: var(--muted); }
 
+/* Logged-in password change (email OTP) */
+.btn[hidden],
+.pw-otp-panel[hidden],
+.pw-field-error[hidden],
+.pw-note[hidden] { display: none; }
+
+.pw-hint { color: var(--muted); margin: -2px 0 10px; }
+.pw-hint.is-error { color: var(--danger); }
+.pw-note { font-size: 0.8rem; color: var(--muted); margin: 10px 0 0; }
+.pw-note.is-error { color: var(--danger); }
+.pw-note.is-success { color: var(--success); }
+.pw-field-error { font-size: 0.76rem; color: var(--danger); margin-top: 5px; }
+
+.pw-otp-panel {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.pw-otp-sent { font-size: 0.82rem; color: var(--text); margin-bottom: 12px; }
+
+.pw-otp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+.pw-otp-row .form-group { margin-bottom: 0; }
+.pw-otp-input { letter-spacing: 0.25em; font-weight: 700; }
+
+@media (max-width: 580px) {
+  .pw-otp-row { grid-template-columns: 1fr; }
+  .pw-otp-row .btn { width: 100%; justify-content: center; }
+}
+
 .form-actions-right {
   display: flex;
   justify-content: flex-end;

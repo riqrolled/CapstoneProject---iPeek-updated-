@@ -533,15 +533,30 @@ async function apiUpdateProfile(fullName, email, contact, department) {
   return user;
 }
 
-async function apiUpdatePassword(currentPassword, newPassword) {
-  const r = await _apiFetch(`${API_BASE}/auth/password`, {
-    method: "PUT",
+/* Logged-in password change: email OTP. A code requested here is only
+   valid for this purpose; the caller never chooses the destination email. */
+async function apiRequestChangePasswordOtp(currentPassword, signal) {
+  const r = await _apiFetch(`${API_BASE}/auth/change-password/request-otp`, {
+    method: "POST",
     headers: { "Content-Type": "application/json", ..._authHeaders() },
-    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    body: JSON.stringify({ current_password: currentPassword }),
+    signal,
   });
-  const d = await r.json();
-  if (!r.ok) throw new Error(d.detail || "Failed to update password.");
-  return d;
+  return r.json();
+}
+
+async function apiChangePassword(currentPassword, newPassword, otp, signal) {
+  const r = await _apiFetch(`${API_BASE}/auth/change-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ..._authHeaders() },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+      otp,
+    }),
+    signal,
+  });
+  return r.json();
 }
 
 /* ── Registration (OTP flow) ────────────────────────────────────────── */

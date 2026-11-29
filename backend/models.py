@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Column, Integer, String, Text, DateTime, ForeignKey, Enum, Float, Boolean,
+    Index,
 )
 from sqlalchemy.orm import relationship
 
@@ -26,12 +27,19 @@ class OTPVerification(Base):
     __tablename__ = "otp_verifications"
 
     id = Column(Integer, primary_key=True, index=True)
-    email = Column(String(120), nullable=False, index=True)
+    email = Column(String(120), nullable=False)
+    # One OTP per (email, purpose). Values: registration, password_reset,
+    # password_change. Default keeps pre-purpose rows as registration.
+    purpose = Column(String(20), nullable=False, default="registration")
     code_hash = Column(String(64), nullable=False)
     expires_at = Column(DateTime, nullable=False)
     verified = Column(Boolean, default=False, nullable=False)
     attempts = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("ix_otp_verifications_email_purpose", "email", "purpose"),
+    )
 
 class User(Base):
     __tablename__ = "users"
