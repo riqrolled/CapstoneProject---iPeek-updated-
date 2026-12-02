@@ -43,11 +43,6 @@
             <h2 class="section-label" id="abstractHeading">Abstract</h2>
             <div class="abstract-text" id="abstractText">Loading...</div>
           </section>
-          <section id="imradViewerCard" class="card paper-document" hidden aria-labelledby="imradHeading">
-            <h2 class="section-label" id="imradHeading">IMRaD Summary</h2>
-            <p class="insight-note">This AI-generated guide uses retrieved repository context. Verify its methods and findings against the cited papers.</p>
-            <div class="ai-box" id="imradBox" aria-live="polite"></div>
-          </section>
       </section>
       <div class="analysis-workspace">
       <section id="insightsPanel" class="insights-panel" aria-labelledby="insightsHeading">
@@ -59,8 +54,13 @@
           </button>
         </header>
         <div id="insightsScroll" class="insights-scroll">
-          <p class="insight-note">Pages are watermarked with your email and today's date. Screenshots cannot be prevented. The watermark identifies the viewer.</p>
+          <p id="readerNote" class="insight-note">Pages are watermarked with your email and today's date. Screenshots cannot be prevented. The watermark identifies the viewer.</p>
           <p id="consentNotice" class="insight-note" hidden>Reader access is unavailable.</p>
+          <p id="imradContextNote" class="insight-note" hidden>AI-generated summary. The author does not permit public viewing of the full paper.</p>
+          <section id="imradViewerCard" class="card imrad-card" hidden aria-labelledby="imradHeading">
+            <h2 class="section-label" id="imradHeading">IMRaD Summary</h2>
+            <div class="imrad-sections" id="imradBox"></div>
+          </section>
           <div id="readerPages" class="watermarked-pages"></div>
         </div>
         <p class="reader-print-notice">Printing is disabled for this paper.</p>

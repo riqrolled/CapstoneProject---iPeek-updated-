@@ -671,13 +671,11 @@ async function apiGaps(researchId) {
   return d;
 }
 
-async function apiImrad(researchId) {
-  const r = await _apiFetch(`${API_BASE}/ai/${researchId}/imrad`, {
-    method: "POST", headers: _authHeaders(),
+async function apiImrad(researchId, signal) {
+  const response = await _apiFetch(`${API_BASE}/ai/${encodeURIComponent(researchId)}/imrad`, {
+    headers: _authHeaders(), signal,
   });
-  const d = await r.json();
-  if (!r.ok) throw new Error(d.detail || "IMRaD analysis failed.");
-  return d;
+  return response.json();
 }
 
 async function apiRefineAnalysis(researchId, query, target) {

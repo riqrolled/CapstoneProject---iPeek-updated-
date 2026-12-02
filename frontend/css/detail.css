@@ -919,6 +919,27 @@
 .reader-progress { position: sticky; top: 0; z-index: 1; display: flex; justify-content: flex-end; padding: 2px 0 10px; background: var(--bg); }
 .card.reader-state .btn { margin-top: 10px; }
 
+/* IMRaD summary shown in the reader panel when public viewing is not permitted. */
+.imrad-sections { display: grid; gap: 16px; }
+.imrad-section-label {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-dk);
+  margin-bottom: 4px;
+}
+.imrad-text {
+  font-size: 0.86rem;
+  line-height: 1.8;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.imrad-state { display: grid; gap: 10px; justify-items: start; }
+.imrad-hint { margin-top: 8px; }
+
 /* Icon-only full-screen control, same small ghost-button treatment. */
 .reader-full-btn { justify-content: center; width: 32px; height: 32px; padding: 5px; }
 .reader-icon-exit,
