@@ -219,6 +219,18 @@ class TokenLimiter:
                 raise LimiterTimeout()
             self._sleeper(min(wait, 1.0) if deadline is not None else wait)
 
+    def eval_capacity_wait(self, tokens: int) -> float | None:
+        """Seconds until a judge-sized call fits, or None when it fits now.
+
+        Read-only: used by callers that waited for room and timed out, so
+        their reported ``retry_after_seconds`` reflects the real window.
+        """
+        with self._lock:
+            self._prune(self._clock())
+            return self._ask_capacity_wait(
+                max(0, int(tokens)) + self.reserve_tokens
+            )
+
     def reserve_for_eval(self, tokens: int, deadline: float | None = None,
                          should_stop=None):
         """Reserve judge tokens only with the full Ask reserve untouched.

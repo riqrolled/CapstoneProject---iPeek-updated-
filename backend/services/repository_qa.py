@@ -596,14 +596,35 @@ def _estimate_tokens(messages) -> int:
 
 
 def _log_provider_failure(call: str, mapped: RepositoryQAError,
-                          attempt: int) -> None:
-    """One WARNING line for a Groq rate limit/timeout. Codes and numbers only."""
-    if mapped.reason not in {"ai_rate_limited", "ai_timeout"}:
+                          attempt: int, exc_class: str | None = None) -> None:
+    """One WARNING line for a Groq failure. Codes, numbers and the exception
+    class only — never provider text, prompts, questions, answers or excerpts."""
+    if mapped.reason not in {"ai_rate_limited", "ai_timeout", "ai_unavailable"}:
         return
     logger.warning(
-        "Groq call degraded (call=%s reason=%s retry_after_seconds=%s attempt=%d)",
+        "Groq call degraded (call=%s reason=%s retry_after_seconds=%s "
+        "attempt=%d exception=%s)",
         call, mapped.reason, mapped.retry_after_seconds, attempt,
+        exc_class or "unknown",
     )
+
+
+# Public wrappers so non-Ask callers (the IMRaD summary) share the exact same
+# provider-error contract without changing Ask's behavior.
+def map_provider_exception(exc: BaseException) -> RepositoryQAError:
+    """Map a Groq exception to the typed ``RepositoryQAError`` contract."""
+    return _provider_exception(exc)
+
+
+def provider_usage_total(response) -> int | None:
+    """Provider-reported total tokens, if any (never any prompt text)."""
+    return _usage_total(response)
+
+
+def log_provider_failure(call: str, mapped: RepositoryQAError,
+                         attempt: int, exc_class: str | None = None) -> None:
+    """Log one numbers-only WARNING for a rate limit/timeout/unavailable."""
+    _log_provider_failure(call, mapped, attempt, exc_class)
 
 
 def _degraded_retry_seconds(mapped: RepositoryQAError) -> int:
@@ -1723,6 +1744,7 @@ class RepositoryQAService:
         self, query: str, college_id: int | None, year: int | None,
         user_id: int, db: AsyncSession,
         context: list[dict] | None = None, user_role: str = "student",
+        retrieval_only: bool = False,
     ) -> dict:
         logger.info("Repository Q&A request (query length=%d)", len(query))
         trace = {
@@ -1744,6 +1766,7 @@ class RepositoryQAService:
         try:
             result = await self._ask_impl(
                 query, college_id, year, user_id, db, context, user_role, trace,
+                retrieval_only=retrieval_only,
             )
             trace["reason"] = result.get("status", "ok")
             return result
@@ -1769,7 +1792,7 @@ class RepositoryQAService:
     async def _ask_impl(
         self, query: str, college_id: int | None, year: int | None,
         user_id: int, db: AsyncSession, context: list[dict] | None,
-        user_role: str, trace: dict,
+        user_role: str, trace: dict, retrieval_only: bool = False,
     ) -> dict:
         allowed, retry_after = self._rate_limiter.check(
             user_id, self.max_per_minute, self.max_per_day,
@@ -1994,6 +2017,29 @@ class RepositoryQAService:
         )
         valid_numbers = set(range(1, len(resolved) + 1))
         prompt, context_blocks = self._build_prompt(query, resolved)
+        if retrieval_only:
+            # Offline retrieval-quality evaluation: stop BEFORE the answer
+            # call and return the exact marker-stripped excerpt blocks, in the
+            # order they would have been sent to the answer call. No answer
+            # token, citation, table or eval token is produced or cached.
+            return {
+                "status": "retrieved",
+                "found": True,
+                "resolved_query": query,
+                "search_queries": search_queries,
+                "topic_changed": topic_changed,
+                "context_blocks": list(context_blocks),
+                "papers": [
+                    {
+                        "research_id": group["paper"].id,
+                        "title": group["paper"].title,
+                        "pages": list(group["pages"]),
+                        "excerpts": len(group["chunks"]),
+                    }
+                    for group in resolved
+                ],
+                "table_skipped": not table_requested,
+            }
         # Same-topic follow-ups use an answer-only prompt: no TABLE_JSON
         # instructions and no table retry.
         table = None

@@ -312,6 +312,25 @@ class AnalysisOut(BaseModel):
     sources: list[AnalysisSource]
 
 
+class ImradSectionsOut(BaseModel):
+    """The four plain-text IMRaD sections. Unsupported ones say
+    "Not stated in the paper." — never invented content."""
+
+    introduction: str
+    methods: str
+    results: str
+    discussion: str
+
+
+class ImradOut(BaseModel):
+    """Cached-or-generated IMRaD summary of ONE approved paper."""
+
+    status: str = "ready"
+    cached: bool
+    imrad: ImradSectionsOut
+    generated_at: str
+
+
 # ---------- Repository Q&A (bounded context, cited) ----------
 
 class AskTurn(BaseModel):

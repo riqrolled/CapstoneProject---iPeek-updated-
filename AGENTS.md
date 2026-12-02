@@ -72,6 +72,19 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   returns metadata, abstract and the reader gate). `/auth/me` returns a
   `landing` hint (`"ask"` for students, `"dashboard"` for librarians) for the
   frontend only — it is never used for access control.
+- IMRaD summaries are served by `GET /ai/{id}/imrad` for approved papers only
+  (legacy `POST /ai/{id}/imrad` shares the same cache and rules), generated on
+  first open, never at approval. Sections are stored as JSON in
+  `ai_analysis.imrad` (no schema change), single-flight per paper, saving only
+  successful non-all-placeholder results. Generation uses the shared token
+  limiter with judge priority (Ask first, 45 s max wait) and the typed Ask
+  `ai_*` errors; unsupported sections say "Not stated in the paper." The client
+  uses `reasoning_effort="low"`/`include_reasoning=False`; the first answer caps
+  at 1500 completion tokens and a `finish_reason=length` retry uses 2100, never
+  the identical request. Generation logs numbers/codes only (finish reason,
+  token counts, empty flag, exception class), never paper text or summaries,
+  and failed results are never cached. Keep clearing this cache on
+  resubmission/delete.
 - Minimal diffs. Do not touch unrelated areas. When a task says "investigate first",
   report findings before editing.
 - Frontend design system: cream base, neomorphic raised elements, glass/blur only for
@@ -113,7 +126,7 @@ the only LLM. SMTP is used for OTP and generated-password emails.
   The judge may reserve only while no Ask is in flight and only if a full Ask
   reserve stays free; evaluation may wait, Ask must not. The reserve is clamped
   to `ASK_EVAL_TPM_BUDGET - ASK_EVAL_MAX_CALL_TOKENS` (defaults 6500, 2500,
-  3500) so one judge call always fits an empty window; startup logs one
+  4800) so one judge call always fits an empty window; startup logs one
   numbers-only WARNING if the configured values make evaluation impossible. A
   waiting judge polls for a client disconnect or a newer Ask from the same user
   about once per second and abandons without storing anything.
@@ -236,12 +249,22 @@ the only LLM. SMTP is used for OTP and generated-password emails.
 
 ## Reference files
 backend/bulk_ingest.py loads archive PDFs, with the folder name deciding the college.
-backend/check_eval_judge.py is the offline judge sanity check (three fixed cases,
-same Faithfulness/AnswerRelevancy metrics); run it with the backend stopped. It
-prints numbers only; per-claim `yes`/`no`/`idk` and per-statement verdict texts go
-only to the temp debug reasons file.
+Test, check, calibration and evaluation scripts live in `backend/testing/`; run them
+from `backend/` as `python -m testing.<script>` (see `backend/testing/README.md`).
+App code must never import from `backend/testing/`.
+backend/testing/check_eval_judge.py is the offline judge sanity check (three fixed
+cases, same Faithfulness/AnswerRelevancy metrics); run
+`python -m testing.check_eval_judge` with the backend stopped. It prints numbers
+only; per-claim `yes`/`no`/`idk` and per-statement verdict texts go only to the temp
+debug reasons file.
 check_users.py, cleanup_users.py and fix_approved_filepaths.py were removed — do not
 recreate them (storage keys come from safe_object_key() only).
+backend/testing/retrieval_eval.py is the offline retrieval-quality evaluation
+(DeepEval Contextual Relevancy/Precision/Recall, plus the answer metrics with
+--with-answer). It runs with the backend stopped, reuses the Ask retrieval and
+the shared Groq judge/limiter, and only adds CSV rows, a summary file and debug
+reasons; it changes no application behavior or scores. Run it from `backend/` as
+`python -m testing.retrieval_eval` (see `docs/retrieval_eval.md`).
 
 ## Keeping this file current
 - When the user states a new rule, changes an existing one, or makes a decision that

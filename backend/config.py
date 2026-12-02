@@ -108,11 +108,11 @@ ASK_EVAL_ENABLED = (
 )
 # Shared in-process sliding 60-second token budget (Groq is about 8K TPM).
 ASK_EVAL_TPM_BUDGET = int(os.environ.get("ASK_EVAL_TPM_BUDGET", "6500"))
-# Largest single judge call estimate (prompt estimate + completion) the judge
-# may need. Used to clamp the Ask reserve so an empty 60 s window can always
-# admit one judge call: effective_reserve <= budget - max_call.
+# Largest single call estimate (prompt estimate + completion) the judge or one
+# IMRaD retry may need. Used to clamp the Ask reserve so an empty 60 s window
+# can always admit one call: effective_reserve <= budget - max_call.
 ASK_EVAL_MAX_CALL_TOKENS = int(
-    os.environ.get("ASK_EVAL_MAX_CALL_TOKENS", "3500")
+    os.environ.get("ASK_EVAL_MAX_CALL_TOKENS", "4800")
 )
 # Tokens kept aside for a full Ask. The judge may only reserve tokens that
 # leave this much room, and Ask pacing waits for this much room before calling
@@ -147,6 +147,34 @@ ASK_EVAL_PENALIZE_AMBIGUOUS = (
 # Judge reasons are written ONLY here (when debug is on); never logged,
 # returned or stored in the database.
 ASK_EVAL_DEBUG_REASONS_FILE = os.environ.get("ASK_EVAL_DEBUG_REASONS_FILE")
+
+# ─────────────────────────────────────────────────────────────────────────
+# IMRaD summary for approved papers (GET /ai/{id}/imrad).
+# Generated on first open, cached as JSON in ai_analysis.imrad, paper-scoped.
+# The generation call uses the shared token window with judge priority (Ask
+# keeps priority) and must fit ASK_EVAL_MAX_CALL_TOKENS.
+# ─────────────────────────────────────────────────────────────────────────
+# Chunks retrieved per section (introduction/methods/results/discussion).
+IMRAD_CHUNKS_PER_SECTION = int(os.environ.get("IMRAD_CHUNKS_PER_SECTION", "3"))
+# Completion cap for the first structured answer call. gpt-oss-120b is a
+# reasoning model, so reasoning tokens also count against this cap.
+IMRAD_MAX_COMPLETION_TOKENS = int(
+    os.environ.get("IMRAD_MAX_COMPLETION_TOKENS", "1500")
+)
+# Retry cap used only when the first answer was cut off (finish_reason=length).
+# Must stay above IMRAD_MAX_COMPLETION_TOKENS so the retry is never identical.
+IMRAD_RETRY_COMPLETION_TOKENS = int(
+    os.environ.get("IMRAD_RETRY_COMPLETION_TOKENS", "2100")
+)
+# Longest wait for a full IMRaD call to fit the shared 60 s token window.
+IMRAD_PACING_MAX_WAIT_SECONDS = int(
+    os.environ.get("IMRAD_PACING_MAX_WAIT_SECONDS", "45")
+)
+# An all-placeholder answer (retrieval found text, model supported nothing) is
+# remembered in-process for this long so repeat opens do not call Groq again.
+IMRAD_NEGATIVE_TTL_SECONDS = int(
+    os.environ.get("IMRAD_NEGATIVE_TTL_SECONDS", "600")
+)
 
 # ─────────────────────────────────────────────────────────────────────────
 # View-only PDF reader (server-rendered, watermarked page images).
